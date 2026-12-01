@@ -1,0 +1,236 @@
+"""She herself cut out of the replay: a small full-length figure beside the main picture, with a dashed line round it
+(as in the published videos, docs/EDIT_STUDY.md), to show how the piece looks when worn.
+
+No model: the replay's camera stands still, so the same room without her (`plate_ms`, a moment she is out of the
+picture) says what isn't her. The plate is laid over every frame (the beauty filter and the focus move the room by
+a few pixels), brought to its light, and what differs by more than a small shift can explain is her.
+"""
+import subprocess
+
+import numpy as np
+
+W, H = 1080, 1920
+SHIFT = 15  # pixels the room may be off after alignment
+DIFF = 12
+FPS = 30
+DASH, GAP = 22, 15
+MIN_SHARE = 0.03  # of the frame: less than this isn't her
+MAX_JUMP = 0.25  # the figure's area from one frame to the next: more, and the cut-out is broken
+
+
+class NoCutout(RuntimeError):
+    """No clean figure here; the video goes without it."""
+
+
+def _read(ffmpeg: str, path, start_ms: float, seconds: float, fps: float, speed: float = 1.0) -> np.ndarray:
+    raw = subprocess.run([ffmpeg, "-v", "error", "-ss", f"{start_ms / 1000:.3f}", "-t", f"{seconds:.3f}", "-i", str(path),
+                          "-an", "-vf", f"setpts=PTS/{speed:.4f},fps={fps},scale={W}:{H}:force_original_aspect_ratio="
+                          f"increase,crop={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+                         capture_output=True, stdin=subprocess.DEVNULL).stdout
+    return np.frombuffer(raw[:len(raw) // (W * H * 3) * W * H * 3], np.uint8).reshape(-1, H, W, 3)
+
+
+def _disc(n: int):
+    import cv2
+
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (n, n))
+
+
+def _lab(x):
+    import cv2
+
+    return cv2.cvtColor(np.clip(x, 0, 255).astype(np.uint8), cv2.COLOR_BGR2LAB).astype(np.float32)
+
+
+def _grey(x):
+    import cv2
+
+    return cv2.cvtColor(np.clip(x, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY)
+
+
+class Plate:
+    """The room without her."""
+
+    def __init__(self, frames: np.ndarray):
+        import cv2
+
+        if not len(frames):
+            raise NoCutout("no picture of the empty room")
+        self.im = np.median(frames, 0).astype(np.float32)
+        self.keys, self.desc = cv2.SIFT_create(4000).detectAndCompute(_grey(self.im), None)
+
+    def onto(self, frame):
+        """The empty room as this frame sees it."""
+        import cv2
+
+        keys, desc = cv2.SIFT_create(4000).detectAndCompute(_grey(frame), None)
+        if desc is None or self.desc is None or len(desc) < 2:
+            raise NoCutout("nothing to align on")
+        pairs = [a for a, b in cv2.BFMatcher().knnMatch(self.desc, desc, k=2) if a.distance < 0.75 * b.distance]
+        if len(pairs) < 60:
+            raise NoCutout(f"only {len(pairs)} points of the room found again")
+        m, inside = cv2.findHomography(np.float32([self.keys[a.queryIdx].pt for a in pairs]),
+                                       np.float32([keys[a.trainIdx].pt for a in pairs]), cv2.RANSAC, 2.5)
+        if m is None or inside.sum() < 50:
+            raise NoCutout("the room does not line up")
+        return cv2.warpPerspective(self.im, m, (W, H), borderMode=cv2.BORDER_REPLICATE)
+
+
+def figure(frame, plate: Plate) -> np.ndarray:
+    """1 where she is, 0 elsewhere."""
+    import cv2
+
+    def soft(x, s):
+        return cv2.GaussianBlur(x, (0, 0), s)
+
+    def small(x):
+        return cv2.resize(x, (W // 6, H // 6), interpolation=cv2.INTER_AREA)
+
+    im, room = frame.astype(np.float32), plate.onto(frame)
+    same = (np.abs(soft(im, 6) - soft(room, 6)).max(2) < 30).astype(np.float32)
+    w = small(same)[..., None]
+    light = cv2.resize((soft(small(im) * w, 15) + 1) / (soft(small(room) * w, 15) + 1), (W, H))
+    a, b = _lab(soft(im, 1.5)), _lab(soft(np.clip(room * light, 0, 255), 1.5))
+    k = np.ones((SHIFT, SHIFT), np.uint8)
+    off = np.maximum(np.maximum(a - cv2.dilate(b, k), cv2.erode(b, k) - a), 0)
+    diff = np.maximum(off[..., 0] * 0.8, np.hypot(off[..., 1], off[..., 2]) * 2.4)
+    ratio = (a[..., 0] + 1) / (b[..., 0] + 1)
+    plain = np.abs(a - b)
+    shadow = (ratio > 0.42) & (ratio < 1.02) & (np.hypot(plain[..., 1], plain[..., 2]) < 9)
+    shadow[:int(H * 0.66)] = False  # on the floor
+    m = ((diff > DIFF) & ~shadow).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, _disc(25))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(1 - m)
+    for i in range(1, n):
+        if st[i, 4] < 9000:
+            m[lab == i] = 1
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, _disc(37))
+    low = int(H * 0.82)  # a dark edge of the room behind dark clothes bites a notch into them; not between the feet
+    m[:low] = cv2.morphologyEx(m[:low], cv2.MORPH_CLOSE, np.ones((75, 1), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+    if n < 2:
+        raise NoCutout("nobody here")
+    return (lab == 1 + st[1:, 4].argmax()).astype(np.uint8)
+
+
+def dashes(mask: np.ndarray, out: np.ndarray) -> None:
+    """A dashed white line round the figure, drawn on `out` (an alpha picture)."""
+    import cv2
+
+    line = cv2.GaussianBlur(mask, (0, 0), 9)
+    found, _ = cv2.findContours((line > 0.5).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not found:
+        return
+    c = max(found, key=len)[:, 0, :].astype(np.float32)
+    c = np.roll(c, -int(c[:, 1].argmin()), 0)
+    c = np.vstack([c, c[:1]])
+    along = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(c, axis=0), axis=1))])
+    n = max(1, round(along[-1] / (DASH + GAP)))
+    step = along[-1] / n
+    for i in range(n):
+        s = np.linspace(i * step, i * step + step * DASH / (DASH + GAP), 8)
+        pts = np.column_stack([np.interp(s, along, c[:, 0]), np.interp(s, along, c[:, 1])])
+        cv2.polylines(out, [np.round(pts * 8).astype(np.int32)], False, 255, 5, cv2.LINE_AA, 3)
+
+
+def sequence(cut, path, ffmpeg: str) -> tuple[list, tuple[int, int]]:
+    """([(bgr, alpha) per frame], (x, y) of their top left corner on the canvas). Raises NoCutout."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import cv2
+
+    seconds = (cut.end_ms - cut.at_ms) / 1000
+    plate = Plate(_read(ffmpeg, path, cut.plate_ms, 5, 2))
+    src = _read(ffmpeg, path, cut.in_ms, seconds * cut.speed + 0.4, FPS, cut.speed)[:round(seconds * FPS)]
+    if len(src) < round(seconds * FPS) - 2:
+        raise NoCutout("not enough footage")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        raw = np.stack(list(pool.map(lambda f: figure(f, plate), src)))
+    share = raw.reshape(len(raw), -1).mean(1)
+    if share.min() < MIN_SHARE:
+        raise NoCutout(f"too little of her: {share.min():.3f}")
+    jump = (np.abs(np.diff(share)) / share[:-1]).max()
+    if jump > MAX_JUMP:
+        raise NoCutout(f"the figure jumps: {jump:.2f}")
+    steady = [raw[max(0, i - 2):i + 3].mean(0) for i in range(len(raw))]  # what five frames agree on
+    slow = [raw[max(0, i - 5):i + 6].mean(0) for i in range(len(raw))]  # the line moves calmly
+    ys, xs = np.where(raw.any(0))
+    pad = 60
+    x0, x1 = max(0, xs.min() - pad), min(W, xs.max() + pad)
+    y0, y1 = max(0, ys.min() - pad), min(H, ys.max() + pad)
+    size = (round((x1 - x0) * cut.height / (y1 - y0)), cut.height)
+    margin = 20
+    box = (size[1] + 2 * margin, size[0] + 2 * margin)
+    inner = (slice(margin, -margin), slice(margin, -margin))
+
+    def scaled(x):
+        return cv2.resize(x.astype(np.float32), size, interpolation=cv2.INTER_AREA)
+
+    out = []
+    for im, m, line in zip(src, steady, slow, strict=True):
+        hard = (m[y0:y1, x0:x1] > 0.5).astype(np.float32)
+        edge = np.clip((cv2.GaussianBlur(hard, (0, 0), 5) - 0.5) * 3.2 + 0.1, 0, 1)
+        a, pic = np.zeros(box, np.float32), np.zeros((*box, 3), np.float32)
+        grown, ring = np.zeros(box, np.float32), np.zeros(box, np.uint8)
+        a[inner], pic[inner] = cv2.GaussianBlur(scaled(edge), (0, 0), 0.8), scaled(im[y0:y1, x0:x1])
+        grown[inner] = scaled(line[y0:y1, x0:x1] > 0.5)
+        dashes(cv2.dilate(grown, _disc(25)), ring)
+        white = ring.astype(np.float32) / 255 * (1 - a)
+        both = a + white
+        pic = (pic * a[..., None] + 255 * white[..., None]) / np.maximum(both, 1e-3)[..., None]
+        out.append((np.clip(pic, 0, 255).astype(np.uint8), both))
+    return out, (round(cut.x - box[1] / 2), round(cut.bottom - box[0] + margin))
+
+
+def stamp(im, piece, corner, grow: float = 1.0, fade: float = 1.0):
+    """The figure onto a frame, in place."""
+    import cv2
+
+    pic, alpha = piece
+    x, y = corner
+    if grow != 1:
+        h, w = alpha.shape
+        size = (max(2, round(w * grow)), max(2, round(h * grow)))
+        pic, alpha = cv2.resize(pic, size), cv2.resize(alpha, size)
+        x, y = x + (w - size[0]) // 2, y + h - size[1]
+    h, w = alpha.shape
+    x0, y0, x1, y1 = max(0, x), max(0, y), min(im.shape[1], x + w), min(im.shape[0], y + h)
+    if x1 <= x0 or y1 <= y0:
+        return im
+    a = (alpha[y0 - y:y1 - y, x0 - x:x1 - x] * fade)[..., None]
+    part = im[y0:y1, x0:x1]
+    im[y0:y1, x0:x1] = (part * (1 - a) + pic[y0 - y:y1 - y, x0 - x:x1 - x] * a).astype(np.uint8)
+    return im
+
+
+def placed(im, seq, at_ms: float, start_ms: int, end_ms: int):
+    """`seq` (from `sequence`) onto the frame at `at_ms` of the video: it springs up, and goes with a short fade."""
+    pieces, corner = seq
+    t = at_ms - start_ms
+    i = int(t * FPS / 1000 + 0.01)
+    if not 0 <= i or at_ms >= end_ms:
+        return im
+    x = min(1.0, t / 260)
+    grow = 1 + 2.2 * (x - 1) ** 3 + 1.2 * (x - 1) ** 2 if x < 1 else 1.0  # past full size, then back
+    return stamp(im, pieces[min(i, len(pieces) - 1)], corner, max(0.05, grow), min(1.0, x * 3, (end_ms - at_ms) / 120))
+
+
+def frame_effect(im, box, t: float):
+    """The published "zoom frame": the picture itself blurred, and one part of it sharp inside a thin white frame."""
+    import cv2
+
+    h, w = im.shape[:2]
+    cx, cy, bw, bh = box
+    x0, x1 = max(8, round((cx - bw / 2) * w)), min(w - 8, round((cx + bw / 2) * w))
+    y0, y1 = max(8, round((cy - bh / 2) * h)), min(h - 8, round((cy + bh / 2) * h))
+    small = cv2.resize(im, (w // 4, h // 4), interpolation=cv2.INTER_AREA)
+    back = cv2.resize(cv2.GaussianBlur(small, (0, 0), 9), (w, h))
+    on = min(1.0, max(0.0, t / 0.18))
+    out = cv2.addWeighted(back, on, im, 1 - on, 0)
+    out[y0:y1, x0:x1] = im[y0:y1, x0:x1]
+    cv2.rectangle(out, (x0, y0), (x1, y1), (255, 255, 255), 3, cv2.LINE_AA)
+    mx, my = (x0 + x1) // 2, (y0 + y1) // 2
+    for p in ((mx, y0), (mx, y1), (x0, my), (x1, my)):
+        cv2.circle(out, p, 13, (255, 255, 255), -1, cv2.LINE_AA)
+    return out

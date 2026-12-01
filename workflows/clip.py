@@ -90,6 +90,7 @@ class ClipWorkflow:
     version = 1
     input_model = ClipInput
     timeout_s = 3600.0  # one advance() runs to the next pause: a cold plan stage takes ~6 min
+    parallel = 4  # videos at once: most of a run waits for the model; the GPU and the encoder are shared (2026-12-01)
     retry_lost = 1  # lost with its worker (restart, crash): retried once, carrying on from its checkpoint
 
     @staticmethod

@@ -13,6 +13,7 @@ What each adapter reuses from the prototype:
   name and moved into place when complete (`_writing`), so a crash or two renders at once never leave
   a half-written shot or video under its real name.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -58,20 +59,75 @@ def _ms(seconds: float) -> int:
 
 # ---- ASR ----------------------------------------------------------------------------------------
 
+class Listener:
+    """The listening check's process (pilot/scripts/edge_check.py --serve), started when first needed and kept:
+    loading its recognizer took as long as listening. It frees the GPU by itself when idle for a few minutes."""
+
+    TIMEOUT_S = 300
+
+    def __init__(self):
+        self._proc, self._lock = None, threading.Lock()
+
+    def start(self):
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._proc = subprocess.Popen(
+                    [sys.executable, str(PILOT / "edge_check.py"), "--serve", "--parent-pid", str(os.getpid())],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            return self._proc
+
+    def check(self, jobs: list[dict]) -> list[dict]:
+        """One caller at a time (PilotASR holds its lock). A process that ended in between is started again once."""
+        for last in (False, True):
+            proc = self.start()
+            stuck = threading.Timer(self.TIMEOUT_S, proc.kill)
+            stuck.start()
+            try:
+                proc.stdin.write(json.dumps({"jobs": jobs}).encode() + b"\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+            except OSError:
+                line = b""
+            finally:
+                stuck.cancel()
+            if line:
+                answer = json.loads(line)
+                if "error" in answer:
+                    raise RuntimeError(f"listening check: {answer['error']}")
+                return answer["out"]
+            proc.kill()
+            if last:
+                raise RuntimeError("the listening check ended without an answer")
+
+
 @dataclass
 class PilotASR:
     _edge_lock: object = field(default_factory=threading.Lock, repr=False)
     _quiet: dict = field(default_factory=dict, repr=False)  # (asset, start, end) → ms: storyboard and
     # match_assets ask for the same cut points, and a rework asks again
 
+    _listener: object = field(default_factory=lambda: Listener(), repr=False)
+    _files: dict = field(default_factory=dict, repr=False)  # video → lock: two runs of one replay at once
+    _files_lock: object = field(default_factory=threading.Lock, repr=False)
+
     def warm(self) -> None:
         """Import the prototype's ASR module ahead of the first run (about 4 s of imports)."""
         import run_job  # noqa: F401
 
+    def prepare_listening(self) -> None:
+        """Load the listening check's recognizer (3-40 s, off a hard disk) while the script is being written."""
+        self._listener.start()
+
+    def _file(self, asset_id: str):
+        """One run at a time transcribes a replay: its files are read, extended and written back."""
+        with self._files_lock:
+            return self._files.setdefault(asset_id, threading.Lock())
+
     def transcribe(self, asset_id: str, window: TimeRange | None = None) -> Transcript:
         import run_job
 
-        rows = run_job.ensure_transcript(path_of(asset_id))
+        with self._file(asset_id):
+            rows = run_job.ensure_transcript(path_of(asset_id))
         lines = [Line(i=n, start_ms=_ms(r["start"]), end_ms=max(_ms(r["end"]), _ms(r["start"]) + 1), text=r["text"])
                  for n, r in enumerate(rows) if r["text"].strip()]
         if window:
@@ -82,7 +138,8 @@ class PilotASR:
         import run_job
 
         spans = run_job.merge_ranges([(r.start_ms / 1000, r.end_ms / 1000) for r in ranges], gap=0)
-        clauses = run_job.ensure_words(path_of(asset_id), spans)
+        with self._file(asset_id):
+            clauses = run_job.ensure_words(path_of(asset_id), spans)
         inside = [c for c in clauses if any(a - 0.5 <= c["start"] and c["end"] <= b + 0.5 for a, b in spans)]
         lines = []
         for n, c in enumerate(inside):
@@ -157,7 +214,7 @@ class PilotASR:
 
     def check_edges(self, jobs: list[dict]) -> list[dict]:
         """Each line listened to as it is cut (clipflow/edges.py): where it should start and end, and whether it
-        says its words. One subprocess for all that aren't known yet; asking again while it runs waits for it."""
+        says its words. The recognizer stays loaded between videos (Listener); asking again while it works waits."""
         with self._edge_lock:
             folder = ROOT / "pilot" / "work" / "edges"
             paths = [folder / (hashlib.sha256(json.dumps([EDGE_VERSION, j], sort_keys=True).encode()).hexdigest()[:20] + ".json")
@@ -165,16 +222,39 @@ class PilotASR:
             todo = [(j, p) for j, p in zip(jobs, paths, strict=True) if not p.exists()]
             if todo:
                 folder.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory() as tmp:
-                    src, dst = Path(tmp) / "jobs.json", Path(tmp) / "out.json"
-                    src.write_text(json.dumps([{**j, "asset": str(path_of(j["asset"]))} for j, _ in todo],
-                                              ensure_ascii=False), encoding="utf-8")
-                    common.run_watched([sys.executable, str(PILOT / "edge_check.py"), str(src), str(dst),
-                                        "--parent-pid", str(os.getpid())])
-                    for (_, p), r in zip(todo, json.loads(dst.read_text(encoding="utf-8")), strict=True):
-                        with _writing(p) as part:
-                            part.write_text(json.dumps(r, ensure_ascii=False), encoding="utf-8")
+                found = self._listener.check([{**j, "asset": str(path_of(j["asset"]))} for j, _ in todo])
+                for (_, p), r in zip(todo, found, strict=True):
+                    with _writing(p) as part:
+                        part.write_text(json.dumps(r, ensure_ascii=False), encoding="utf-8")
             return [json.loads(p.read_text(encoding="utf-8")) for p in paths]
+
+    def stops(self, asset_id: str, ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Where she stops speaking, if only for a moment, in these stretches (clipflow/edges.py); kept on disk."""
+        import numpy as np
+
+        from .. import edges
+
+        out, video = [], path_of(asset_id)
+        for a, b in ranges:
+            key = hashlib.sha256(json.dumps(["stops", EDGE_VERSION, asset_id, video.stat().st_size, a, b]).encode()).hexdigest()[:20]
+            path = ROOT / "pilot" / "work" / "stops" / f"{key}.json"
+            if not path.exists():
+                raw = subprocess.run([common.ffmpeg_bin(), "-v", "error", "-ss", f"{a / 1000:.3f}", "-t", f"{(b - a) / 1000:.3f}",
+                                      "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                                     capture_output=True, stdin=subprocess.DEVNULL).stdout
+                x = np.frombuffer(raw, np.float32)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with _writing(path) as part:
+                    part.write_text(json.dumps(edges.stops(edges.loudness(x, 16000, _voice(x)), a)), encoding="utf-8")
+            out += [tuple(v) for v in json.loads(path.read_text(encoding="utf-8"))]
+        return sorted(out)
+
+    def check_final(self, path: str, lines: list[tuple[int, int, str]]) -> list[dict]:
+        """The finished video listened to, line by line (start, end, the words on screen): is each heard whole?"""
+        p = Path(path) if Path(path).is_absolute() else ROOT / path
+        with self._edge_lock:
+            return self._listener.check([{"asset": str(p), "start": a, "end": b, "line": text, "judge": True, "final": True}
+                                         for a, b, text in lines])
 
     def inner_pauses(self, asset_id: str, start_ms: int, end_ms: int) -> list[tuple[int, int]]:
         """[(start, end)] of the pauses in this stretch, from the voice model (clipflow/finish.py)."""
@@ -221,7 +301,7 @@ class PilotASR:
         return start_ms + int(np.argmin(energy)) * 10 + 5
 
 
-EDGE_VERSION = 2  # of clipflow/edges.py and edge_check.py: a change there asks again
+EDGE_VERSION = 10  # of clipflow/edges.py and edge_check.py: a change there asks again
 _vad = None
 
 
@@ -247,18 +327,77 @@ def _voice(samples):
 
 @dataclass
 class PilotFrames:
-    _absent: dict = field(default_factory=dict, repr=False)
-    _faces: dict = field(default_factory=dict, repr=False)
+    cache: Path = ROOT / "pilot" / "work" / "presence"  # what was seen in the replay doesn't change
+    _futures: dict = field(default_factory=dict, repr=False)
+    _lock: object = field(default_factory=threading.Lock, repr=False)
+    _ahead: object = field(default=None, repr=False)
+
+    def _once(self, key: tuple, work):
+        """`work()` once per key, ever: on disk, and asked for twice at a time it is worked out once."""
+        from concurrent.futures import Future
+
+        with self._lock:
+            fut = self._futures.get(key)
+            mine = fut is None
+            if mine:
+                fut = self._futures[key] = Future()
+        if not mine:
+            return fut.result()
+        try:
+            video = path_of(key[1])
+            stamp = video.stat() if video.exists() else None
+            name = json.dumps([PRESENCE_VERSION, *key, stamp and [stamp.st_size, int(stamp.st_mtime)]], ensure_ascii=False)
+            path = self.cache / (hashlib.sha256(name.encode()).hexdigest()[:20] + ".json")
+            if path.exists():
+                value = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                value = work(video)
+                if stamp:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with _writing(path) as part:
+                        part.write_text(json.dumps(value), encoding="utf-8")
+            fut.set_result(value)
+            return value
+        except BaseException as e:
+            with self._lock:
+                self._futures.pop(key, None)  # asked again, tried again
+            fut.set_exception(e)
+            raise
+
+    def look_ahead(self, asset_id: str, windows: list[tuple[int, int, int | None]]) -> None:
+        """Work out `absent` for these in the background: matching the footage asks for dozens, one by one."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with self._lock:
+            if self._ahead is None:
+                self._ahead = ThreadPoolExecutor(max_workers=8, thread_name_prefix="presence")
+        for w in windows:
+            if ("seen", asset_id, *w[:2]) not in self._futures:
+                self._ahead.submit(self._quietly, asset_id, *w)
+
+    def _quietly(self, *args) -> None:
+        with contextlib.suppress(Exception):
+            self.absent(*args)
 
     def face(self, asset_id: str, at_ms: int) -> tuple[float, float, float, float] | None:
         """Where her face is around this moment, as shares of the frame; None when none is found twice."""
-        key = (asset_id, at_ms // 200)
-        if key not in self._faces:
-            try:
-                self._faces[key] = _find_face(path_of(asset_id), at_ms)
-            except Exception:  # noqa: BLE001  (no OpenCV, unreadable frame: framed on the middle)
-                self._faces[key] = None
-        return self._faces[key]
+        at_ms = at_ms // 200 * 200
+        try:
+            box = self._once(("face", asset_id, at_ms), lambda video: _find_face(video, at_ms))
+        except Exception:  # noqa: BLE001  (no OpenCV, unreadable frame: framed on the middle)
+            return None
+        return tuple(box) if box else None
+
+    def clear(self, asset_id: str, at_ms: int) -> bool:
+        """Is the picture clear from here on for the opening's first moment? Against how sharp this part of the replay
+        usually is: a whirl of motion or the compression's blocks make a poor first impression (2026-12-01 review)."""
+        try:
+            chunk = at_ms // REF_CHUNK_MS
+            usual = self._once(("usual", asset_id, chunk), lambda video: _usual_detail(video, chunk))
+            got = self._once(("detail", asset_id, at_ms), lambda video: _detail(video, at_ms, OPENING_FRAMES))
+        except Exception:  # noqa: BLE001  not measured: as it is
+            return True
+        return not got or sum(x < BLURRED * usual for x in got) < BLURRED_FRAMES
 
     def sample(self, asset_id: str, ranges: list[TimeRange], every_ms: int) -> list[Frame]:
         import vision
@@ -278,16 +417,15 @@ class PilotFrames:
 
     def absent(self, asset_id: str, start_ms: int, end_ms: int, min_ms: int | None = None) -> list[tuple[int, int]]:
         """Cache the presence check per source window, including when matching footage again."""
-        key = (asset_id, start_ms, end_ms, min_ms)
-        if key not in self._absent:
-            self._absent[key] = absent_spans(path_of(asset_id), start_ms, end_ms, min_ms or ABSENT_MS)
-        return self._absent[key]
+        seen = self._once(("seen", asset_id, start_ms, end_ms), lambda video: in_picture(video, start_ms, end_ms))
+        return spans_without(seen, start_ms, min_ms or ABSENT_MS)
 
 
 # Someone counts as in the picture when OpenCV finds a face (front or side), or failing that a person
 # (HOG): an anchor leaning in to show the fabric or turning round loses her face for a frame or two,
 # not more. Measured 2026-11-28 on three videos: good live shots never missed more than 1 frame in a
 # row at 4 per second; the anchor bending out of frame missed 8 (2 s).
+PRESENCE_VERSION = 1  # a change to the checks below looks again
 PRESENCE_FPS = 4
 ABSENT_MS = 1250  # shorter gaps are a turn or a lean
 _local = threading.local()  # OpenCV's detectors are not safe to share between threads:
@@ -303,6 +441,36 @@ def _presence_detectors():
         _local.detectors = (cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml"),
                             cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_profileface.xml"), hog)
     return _local.detectors
+
+
+OPENING_FRAMES = 8  # looked at from the start of an opening, 6 a second
+BLURRED = 0.5  # of the usual detail: below this a frame is blurred (real openings: 0.2-0.45 bad, 0.65-1.3 good)
+BLURRED_FRAMES = 2  # this many blurred ones make it a poor opening
+REF_CHUNK_MS = 300_000
+
+
+def _detail(video: Path, at_ms: int, n: int) -> list[float]:
+    """How much fine detail each of `n` frames has, 6 a second: the upper quartile over tiles, background aside."""
+    import cv2
+    import numpy as np
+
+    w, h = 540, 960
+    raw = subprocess.run([common.ffmpeg_bin(), "-v", "error", "-ss", f"{max(0, at_ms) / 1000:.3f}", "-t", f"{n / 6 + 0.1:.2f}",
+                          "-i", str(video), "-vf", f"fps=6,scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                         capture_output=True, stdin=subprocess.DEVNULL).stdout
+    out = []
+    for g in np.frombuffer(raw, np.uint8)[:len(raw) // (w * h) * w * h].reshape(-1, h, w)[:n]:
+        x = cv2.Laplacian(g[int(.12 * h):int(.8 * h), int(.1 * w):int(.9 * w)].astype(np.float32), cv2.CV_32F)
+        tiles = [x[i:i + 40, j:j + 40].var() for i in range(0, x.shape[0] - 39, 40) for j in range(0, x.shape[1] - 39, 40)]
+        out.append(float(np.percentile(tiles, 75)))
+    return out
+
+
+def _usual_detail(video: Path, chunk: int) -> float:
+    import numpy as np
+
+    seen = [x for k in range(8) for x in _detail(video, int((chunk + (k + 0.5) / 8) * REF_CHUNK_MS), 2)]
+    return float(np.median(seen)) if seen else 0.0
 
 
 def _find_face(video: Path, at_ms: int):
@@ -329,6 +497,11 @@ def _find_face(video: Path, at_ms: int):
 
 def absent_spans(video: Path, start_ms: int, end_ms: int, min_ms: int = ABSENT_MS) -> list[tuple[int, int]]:
     """[(start_ms, end_ms)] where nobody is in view for at least `min_ms`. Without OpenCV: [] (not checked)."""
+    return spans_without(in_picture(video, start_ms, end_ms), start_ms, min_ms)
+
+
+def in_picture(video: Path, start_ms: int, end_ms: int) -> list[bool]:
+    """Is somebody in view, PRESENCE_FPS times a second."""
     try:
         import cv2
         import numpy as np
@@ -347,6 +520,10 @@ def absent_spans(video: Path, start_ms: int, end_ms: int, min_ms: int = ABSENT_M
                 or len(side.detectMultiScale(g, 1.1, 4, minSize=(24, 24)))
                 or len(side.detectMultiScale(cv2.flip(g, 1), 1.1, 4, minSize=(24, 24))))
         seen.append(bool(face) or len(hog.detectMultiScale(frame, winStride=(8, 8), scale=1.05)[0]) > 0)
+    return seen
+
+
+def spans_without(seen: list[bool], start_ms: int, min_ms: int) -> list[tuple[int, int]]:
     step = 1000 // PRESENCE_FPS
     spans, run = [], None
     for n, present in enumerate([*seen, True]):
@@ -582,6 +759,20 @@ def _wrap(text: str, width: int = 14) -> str:
     return text[:cut] + "\\N" + text[cut:]
 
 
+_parts = None
+_parts_lock = threading.Lock()
+
+
+def _parts_pool(n: int):
+    global _parts
+    from concurrent.futures import ThreadPoolExecutor
+
+    with _parts_lock:
+        if _parts is None:
+            _parts = ThreadPoolExecutor(max_workers=n, thread_name_prefix="render")
+        return _parts
+
+
 @dataclass
 class PilotRenderer:
     out_root: Path = ROOT / "renders"
@@ -630,12 +821,28 @@ class PilotRenderer:
                         "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", str(tmp)])
         return out, False
 
-    def _finished_part(self, item, frames: int, enc) -> tuple[Path, bool]:
+    def _cutouts(self, timeline: Timeline) -> list:
+        """[(cutout, its frames)]; one that can't be cut cleanly is left out."""
+        from .cutout import NoCutout, sequence
+
+        out = []
+        for c in timeline.cutouts:
+            try:
+                out.append((c, sequence(c, path_of(c.asset_id), common.ffmpeg_bin())))
+            except NoCutout as e:
+                print(f"cutout left out: {e}", flush=True)
+        return out
+
+    def _finished_part(self, item, frames: int, enc, cutouts=()) -> tuple[Path, bool]:
         """One picture with the house finish, without sound. Cached by content like `_part`."""
+        from .cutout import placed
         from .finish_render import finished_frames
 
-        key = hashlib.sha256(json.dumps(["finish-1", frames, item.model_dump(exclude={"at_ms", "shot_seq", "out_ms"})],
-                                        sort_keys=True).encode()).hexdigest()[:16]
+        end = item.at_ms + frames * 1000 / FPS
+        cutouts = [(c, seq) for c, seq in cutouts if c.at_ms < end and item.at_ms < c.end_ms]
+        over = [["cut-1", item.at_ms, c.model_dump()] for c, _ in cutouts]
+        key = hashlib.sha256(json.dumps(["finish-2", frames, item.model_dump(exclude={"at_ms", "shot_seq", "out_ms"}),
+                                         *over], sort_keys=True).encode()).hexdigest()[:16]
         out = self.cache / f"f{key}.mp4"
         if out.exists():
             if _playable(out):
@@ -653,9 +860,11 @@ class PilotRenderer:
                                       "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                                       str(tmp)], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
                 try:
-                    for im in finished_frames(item, path_of(item.asset_id), common.ffmpeg_bin(),
-                                              common.ffmpeg_bin("ffprobe"), frames, W, H, FPS):
-                        p.stdin.write(im.tobytes())
+                    for k, im in enumerate(finished_frames(item, path_of(item.asset_id), common.ffmpeg_bin(),
+                                                           common.ffmpeg_bin("ffprobe"), frames, W, H, FPS)):
+                        for c, seq in cutouts:
+                            im = placed(im, seq, item.at_ms + k * 1000 / FPS, c.at_ms, c.end_ms)
+                        p.stdin.write(memoryview(im).cast("B"))
                     p.stdin.close()
                     err = p.stderr.read().decode("utf-8", "replace")
                     if p.wait():
@@ -672,7 +881,7 @@ class PilotRenderer:
 
         import numpy as np
 
-        from .finish_render import SR, ass, voice_track
+        from .finish_render import SR, ass, at_tempo, voice_track
 
         if self.cache.exists():
             _sweep(self.cache)
@@ -681,11 +890,19 @@ class PilotRenderer:
         counts = [max(1, round(e * FPS / 1000) - round(v.at_ms * FPS / 1000))
                   for v, e in zip(timeline.video, ends, strict=True)]
         enc = common.video_encoder_args()
-        with ThreadPoolExecutor(max_workers=self.parallel_parts) as pool:
-            sound = pool.submit(voice_track, timeline.audio, timeline.duration_ms, common.ffmpeg_bin(), path_of, _voice)
-            done = list(pool.map(lambda x: self._finished_part(x[0], x[1], enc),
-                                 zip(timeline.video, counts, strict=True)))
-            voice = sound.result()
+        # the longest first: the last picture to finish is a short one. One pool for every video being
+        # rendered: the encoder takes a limited number of sessions, and more at once isn't faster
+        work = list(zip(timeline.video, counts, strict=True))
+        cost = [n * (2.5 if v.smooth == "interpolate" else 1.5 if not v.live else 1) for v, n in work]
+        cutouts = self._cutouts(timeline)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            s = timeline.tempo  # put together at her own pace, then sped up as a whole
+            sound = pool.submit(voice_track, [a.model_copy(update={"at_ms": round(a.at_ms * s)}) for a in timeline.audio],
+                                round(timeline.duration_ms * s), common.ffmpeg_bin(), path_of, _voice)
+            parts = {k: _parts_pool(self.parallel_parts).submit(self._finished_part, *work[k], enc, cutouts)
+                     for k in sorted(range(len(work)), key=lambda k: -cost[k])}
+            done = [parts[k].result() for k in range(len(work))]
+            voice = at_tempo(sound.result(), s, common.ffmpeg_bin(), timeline.duration_ms)
         out_dir = self.out_root / timeline.run_id
         out_dir.mkdir(parents=True, exist_ok=True)
         final = out_dir / f"final_v{timeline.version}.mp4"

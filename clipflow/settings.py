@@ -28,6 +28,7 @@ class Settings:
     llm_api_key: str = field(default="", repr=False)
     llm_model: str = ""
     llm_vision_model: str = ""
+    llm_routine_model: str = ""  # selling-point matching and the storyboard; empty = llm_model
     database_url: str = field(default="", repr=False)
     artifacts_dir: Path = ROOT / "pilot" / "work" / "artifacts"
 
@@ -39,6 +40,7 @@ class Settings:
             llm_api_key=env.get("LLM_API_KEY", ""),
             llm_model=env.get("LLM_MODEL", ""),
             llm_vision_model=env.get("LLM_VISION_MODEL", "") or env.get("LLM_MODEL", ""),
+            llm_routine_model=env.get("LLM_ROUTINE_MODEL", ""),
             database_url=env.get("DATABASE_URL", ""),
         )
 

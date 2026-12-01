@@ -22,7 +22,7 @@ def open_checkpointer(database_url: str | None, name: str = "clipflow-checkpoint
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
 
-    pool = ConnectionPool(database_url, min_size=1, max_size=4, open=True, check=ConnectionPool.check_connection,
+    pool = ConnectionPool(database_url, min_size=1, max_size=10, open=True, check=ConnectionPool.check_connection,
                           kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row,
                                   "application_name": name})
     try:

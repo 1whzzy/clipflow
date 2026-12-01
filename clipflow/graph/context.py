@@ -23,6 +23,11 @@ class Limits:
     model_concurrency: int = 6  # parallel model calls per step (relay rate limit; V2.0 §3.4)
     locate_lines_per_call: int = 600  # same chunk size as the prototype (run_job.CHUNK_LINES)
     locate_overlap_lines: int = 30  # neighbouring chunks share this many lines (about a minute of speech)
+    phrases: bool = True  # cut in phrases from one short passage, as the published videos are (docs/EDIT_STUDY.md)
+    tempo: float = 1.25  # her pace in the finished video (the published ones: 1.2-1.35)
+    versions: int = 5  # complete narrations made side by side, the best of which is used (1: just one)
+    two_picks: bool = True  # ask for two picks at once instead of a second one after the first falls short: one
+                            # model call more per video when the first is fine, 20-80 s less when it isn't
     # Speed (target: P95 of 45 s for a standard clip, 2026-11-28)
     rank_footage_with_model: bool = False  # 素材召回 Agent ranks the footage (+6 s); off: code takes the first
                                            # unused candidate (they are already filtered by shot type and colour)

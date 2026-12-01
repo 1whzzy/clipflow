@@ -28,6 +28,7 @@ class Workflow(Protocol):
     version: ClassVar[int]  # bump when stored inputs or saved state are no longer compatible
     input_model: ClassVar[type[BaseModel]]  # checked at submit, before the task exists
     timeout_s: ClassVar[float]  # per advance() call
+    # optional: `parallel: ClassVar[int]`, how many tasks one worker process may run at once (1 otherwise)
     # optional: `label: ClassVar[str]`, the name people see in the workbench (the type otherwise)
     # optional: `title(input: dict) -> str`, a short name for one task in lists (e.g. the product)
 

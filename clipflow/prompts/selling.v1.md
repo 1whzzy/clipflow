@@ -1,7 +1,7 @@
 ---
 prompt_id: selling
 version: 1
-tier: reasoning
+tier: routine
 owner: AI 项目组
 eval_set: selling_order（待建）
 change: 初版。来自 V1.0 llm_selling_points；品类规则移到 config.yaml，由代码传入。

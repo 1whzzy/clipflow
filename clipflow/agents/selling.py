@@ -37,7 +37,7 @@ class SellingAgent(Agent[SellingInput, SellingPoints]):
     prompt_id = "selling"
     input_model = SellingInput
     output_model = SellingPoints
-    tier = "reasoning"
+    tier = "routine"
 
     def repair(self, inp, out):
         """Renumber priorities 1..n, and reduce evidence like 「rule:priority.其他：显瘦属于核心属性…」 to the id

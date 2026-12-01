@@ -1,22 +1,33 @@
 """Nodes 3–7: the slice-mode front (replay → the anchor's best lines). Run as the `slice_front` subgraph."""
+import re
+import threading
+import time
+from typing import NamedTuple
 from concurrent.futures import ThreadPoolExecutor
 
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
 from ..agents import AgentFailed, CaptionAgent, ComplianceAgent, LocateAgent, SelectQuotesAgent, VisionAgent
-from ..agents.captions import CaptionInput, CaptionLine, proofread
-from ..agents.polish import AROUND, WEAK_HOOK, Context, PolishAgent, PolishInput, QuoteContext, polished, ranked_titles
+from ..agents.captions import CaptionInput, CaptionLine, Proofread, proofread
+from ..agents.polish import AROUND, WEAK_HOOK, Context, PolishAgent, PolishInput, QuoteContext, polished
+from ..agents.breaks import BreakLine, BreaksAgent, BreaksInput
+from ..agents.judge import Clause, FinalLine, JudgeAgent, JudgeInput, ReviewAgent, ReviewInput, Version, VersionLine
+from ..agents.titles import NumberedTitle, TitleAgent, TitleInput, TitleJudgeAgent, TitleJudgeInput, TitleLine
+from ..agents.titles import chosen as chosen_title
+from ..agents.cut import CutAgent, CutInput, Phrase
 from ..agents.compliance import ReviewShot, quote_input, vetted
 from ..agents.locate import LocateInput, to_blocks
-from ..agents.script import QuoteRules, RefHook, SelectInput, to_quotes
+from ..agents.script import QuoteRules, RefHook, SelectInput, quote_ms, to_quotes
 from ..agents.vision import VisionInput, to_frame_tags
-from ..contracts import Block, FrameTags, Line, ProductBlocks, TimeRange, Transcript
+from ..contracts import Block, FrameTags, Line, ProductBlocks, Quote, QuoteList, TimeRange, Transcript
 from ..contracts.request import parse_ms
+from ..edges import clean_clauses, phrases
 from ..graph.context import RunContext
 from ..graph.state import RunState
+from ..storage.artifacts import content_hash
 from ._util import load, request, rework_notes, trace, warning_flags
-from .plan import prefetch_plan
+from .plan import NOT_CLEAN, cut_points, enough_ms, listen_to, prefetch_plan, uncuttable
 
 
 def transcribe(state: RunState, runtime: Runtime[RunContext]) -> dict:
@@ -106,6 +117,8 @@ def refine_words(state: RunState, runtime: Runtime[RunContext]) -> dict:
     clauses = clauses.model_copy(update={"lines": [c for c in clauses.lines
                                                    if not invented(c, ctx.rules.invented_lines)]})
     if clauses.lines:
+        if ctx.limits.phrases and ctx.rules.finish and (silent := _silences(ctx, clauses)):
+            clauses = clauses.model_copy(update={"lines": phrases(clauses.lines, silent)})
         return {"clauses": ctx.store.put("clauses", clauses)}
     # Word timestamps came back empty (an ASR hiccup on these ranges): use the line-level transcript
     # inside the blocks. Cuts are less exact, but the run goes on, flagged, instead of feeding the
@@ -168,10 +181,76 @@ def look(state: RunState, runtime: Runtime[RunContext]) -> dict:
     n, short = state.get("replay_n") or 0, sum(b.end_ms - b.start_ms for b in kept) < ctx.limits.min_product_ms
     out["next_replay"] = bool(short and not state.get("time_hint") and n + 1 < len(req.source_videos))
     out["shows_product"] = not short
+    if not out["next_replay"] and ctx.rules.finish:
+        _get_ready(ctx)
     if out["next_replay"]:
         out["replay_n"] = n + 1
         out["flags"] = flags + [f"replay_skipped:{blocks.asset_id}"]
     return out
+
+
+_used_lock = threading.Lock()  # several videos are made at once
+MAX_REMEMBERED = 4  # later ones may use a line again: a product has only so many good ones
+
+
+def _used(ctx: RunContext, product: str) -> list[dict]:
+    """The lines of the product's last videos: [{run, asset, spans: [(start, end, role)]}]."""
+    return (ctx.store.get_cached(f"used-{product}") or {}).get("videos", [])
+
+
+SAME = 0.5
+
+
+def _share_used(ctx: RunContext, req, quotes: list, by_i: dict) -> float:
+    """How much of this narration was in one of the product's last videos already."""
+    mine = [(by_i[q.line_ids[0]].start_ms, by_i[q.line_ids[-1]].end_ms, q.asset_id) for q in quotes]
+    total = sum(b - a for a, b, _ in mine)
+
+    def shared(v):
+        return sum(max(0, min(b, y) - max(a, x)) for a, b, asset in mine for x, y, _ in v["spans"] if asset == v["asset"])
+
+    return max((shared(v) / max(1, total) for v in _used(ctx, req.product.name) if v["run"] != req.run_id), default=0.0)
+
+
+def _remember_lines(ctx: RunContext, req, quotes: list, by_i: dict) -> None:
+    mine = {"run": req.run_id, "asset": quotes[0].asset_id, "spans": [
+        [by_i[q.line_ids[0]].start_ms, by_i[q.line_ids[-1]].end_ms, q.role] for q in quotes]}
+    with _used_lock:
+        earlier = [v for v in _used(ctx, req.product.name) if v["run"] != req.run_id]
+        ctx.store.put_cached(f"used-{req.product.name}", {"videos": [mine, *earlier][:MAX_REMEMBERED]})
+
+
+def _unlike_earlier(ctx: RunContext, req, inp: SelectInput, rows: list[dict]) -> tuple[SelectInput, SelectInput]:
+    """(the question without the lines the product's last videos used, the one without their openings only). The
+    first while enough is left to choose from (three times the shortest length, of what the knowledge base calls
+    usable when it knows this replay); otherwise both are the second."""
+    earlier = [v for v in _used(ctx, req.product.name) if v["run"] != req.run_id and v["asset"] == inp.asset_id]
+    if not earlier:
+        return inp, inp
+    # its own question: never the answer an earlier run of the product got
+    inp = inp.model_copy(update={"take": 10 + int(content_hash(req.run_id)[:8], 16)})
+
+    def without(roles):
+        spans = [(a, b) for v in earlier for a, b, role in v["spans"] if role in roles]
+        return [c for c in inp.clauses if not any(c.start_ms < b and a < c.end_ms for a, b in spans)]
+
+    good = [(r["start_ms"], r["end_ms"]) for r in rows if r.get("usage") in ("as_is", "voice_only")]
+    def question(roles):
+        left = without(roles)
+        usable = [c for c in left if not good or any(c.start_ms < b and a < c.end_ms for a, b in good)]
+        enough = sum(c.end_ms - c.start_ms for c in usable) >= inp.rules.target_ms[0] * 3
+        return inp.model_copy(update={"clauses": left}) if enough else None
+
+    # the same opening again is the same video again: without it whatever is left
+    wide = question(("opening",)) or inp.model_copy(update={"clauses": without(("opening",)) or inp.clauses})
+    return question(("opening", "middle", "ending")) or wide, wide
+
+
+def _get_ready(ctx: RunContext) -> None:
+    """Load the listening check's recognizer while the script is being written."""
+    ready = getattr(ctx.asr, "prepare_listening", None)
+    if ready:
+        ready()
 
 
 def select_quotes(state: RunState, runtime: Runtime[RunContext]) -> dict:
@@ -199,11 +278,27 @@ def select_quotes(state: RunState, runtime: Runtime[RunContext]) -> dict:
         rework_notes=rework_notes(ctx, state, "content"),
         **_from_library(ctx, req.product, clauses, rows),
     )
+    stuck = {c.i for c in clauses.lines if any(a <= (c.start_ms + c.end_ms) // 2 <= b
+                                               for a, b in uncuttable(ctx, clauses.asset_id))}
+    if stuck and not (ctx.rules.finish and ctx.limits.versions > 1):  # found out by this run or an earlier one
+        inp = inp.model_copy(update={"risky": inp.risky | dict.fromkeys(stuck, "剪不干净")})
+    clean = _clean(ctx, clauses)  # where she really stops: only there can a quote be cut
+    if clean:
+        inp = inp.model_copy(update={"pause_before": sorted(clean[0]), "pause_after": sorted(clean[1])})
+    wide = inp  # what a last attempt may choose from
+    if req.options.different:
+        inp, wide = _unlike_earlier(ctx, req, inp, rows)
     agent = SelectQuotesAgent()
     rework_agent = SelectQuotesAgent()
     rework_agent.max_attempts = 1  # a re-pick gets one call; the better of the two picks goes on
-    result, entries, flags = _pick(ctx, inp, rows, agent, rework_agent, use_shortlist=not state.get("time_hint"))
-    quotes = to_quotes(inp, result.output)
+    chosen = (_best_of(ctx, req, clauses, inp.model_copy(update={"rework_notes": []}), rows, clean, rework_agent, stuck)
+              if ctx.rules.finish and ctx.limits.versions > 1 else None)
+    if chosen:
+        result, spare, entries, flags = chosen[0], None, chosen[4], chosen[5]
+    else:
+        result, spare, entries, flags = _pick(ctx, inp, rows, agent, rework_agent,
+                                              use_shortlist=not state.get("time_hint"))
+    quotes = chosen[1] if chosen else to_quotes(inp, result.output)
     # Check the lines for compliance now, while they are only lines: a content problem found here
     # costs one more pick, not a pick plus a storyboard and a footage match (it used to be found
     # only after both). The selling-point match and the storyboard for the same lines run meanwhile
@@ -211,58 +306,64 @@ def select_quotes(state: RunState, runtime: Runtime[RunContext]) -> dict:
     # auto_review asked for is checked once.
     rounds = 0 if inp.rework_notes else ctx.limits.review_rounds  # 0: check once (drop lines, no re-pick)
     best = None
-    titles: list = []
+    idea = None  # the opening title, if there is one
     if ctx.rules.finish:
-        quotes, titles, more, notes = _polish(ctx, req, clauses, quotes, inp.risky)
+        if chosen:
+            quotes, more, notes = chosen[1], [], chosen[3]
+        else:
+            quotes, _, more, notes = _polish(ctx, req, clauses, quotes, inp.risky, clean)
         entries += more
         flags += notes
-        wrong = [n for n in notes if n.startswith(("weak_hook", "polish_short", "polish_not"))]
-        if wrong and not inp.rework_notes:  # one better pick
-            redo = inp.model_copy(update={"rework_notes": [PICK_AGAIN[n.partition(":")[0]].format(n.partition(":")[2])
-                                                           for n in wrong]})
+        wrong = _wrong(notes)
+        # falls short: the other pick (it is there already), and only then a better one is asked for
+        for other in ([spare] if spare else []) + [None]:
+            if not wrong or inp.rework_notes or (other is None and spare and _worth(notes) >= (0, GOOD_ENOUGH_HOOK)):
+                break
             try:
-                again = rework_agent.run_cached(redo, ctx.models, ctx.store)
-                q2, t2, more, notes2 = _polish(ctx, req, clauses, to_quotes(redo, again.output), inp.risky)
+                near = next(iter(sessions(wide, rows, 1)), None)
+                again = other.result() if other else rework_agent.run_cached((_only(wide, near) if near else wide).model_copy(update={"rework_notes": [
+                    PICK_AGAIN[n.partition(":")[0]].format(n.partition(":")[2]) for n in wrong]}), ctx.models, ctx.store)
+                q2, _, more, notes2 = _polish(ctx, req, clauses, to_quotes(wide, again.output), inp.risky, clean)
                 entries += [trace("select_quotes", again), *more]
-                left = [n for n in notes2 if n.startswith(("weak_hook", "polish_short", "polish_not"))]
-                def worth(ns):  # fewer problems, then the stronger opening
-                    hook = next((int(n.split(":")[1][0]) for n in ns if n.startswith("weak_hook")), 5)
-                    return -len([n for n in ns if not n.startswith("weak_hook")]), hook
-
-                if worth(left) > worth(wrong):
-                    quotes, titles, result = q2, t2, again
-                    flags = [f for f in flags if f not in wrong] + notes2
-            except AgentFailed as e:
+                if _worth(notes2) > _worth(notes):
+                    quotes, result = q2, again
+                    flags = [f for f in flags if f not in notes] + notes2
+                    notes, wrong = notes2, _wrong(notes2)
+            except Exception as e:  # noqa: BLE001  the first pick stands
+                if not isinstance(e, AgentFailed) and other is None:
+                    raise
                 flags.append(f"select_quotes_rework_failed:{e}")
+        if not chosen and ctx.limits.versions > 1:  # made the old way (too little in one sitting): read all the same
+            quotes, entry, more = _final_review(ctx, req, clauses, quotes)
+            entries += [entry] if entry else []
+            flags += more
     # Not `with`: leaving it would wait for every prefetch, also those of picks the check rejected
     # (their storyboard took up to a minute and nobody needs it; 2026-11-28 benchmark).
-    pool = ThreadPoolExecutor(max_workers=3)
+    pool = ThreadPoolExecutor(max_workers=4)
     try:
         for n in range(rounds + 1):
             prefetch = pool.submit(prefetch_plan, ctx, state, req, quotes.quotes)
-            captions = pool.submit(_proofread, ctx, req, quotes.quotes)  # 字幕校对, also meanwhile
+            captions = pool.submit(_proofread, ctx, req, quotes.quotes, {c.i: c for c in clauses.lines})  # 字幕校对, also meanwhile
             answer = None
             try:
-                question = quote_input(req.product, quotes.quotes)  # the opening titles are checked with the lines
-                question = question.model_copy(update={"shots": question.shots + [
-                    ReviewShot(seq=TITLE_SEQ + k, purpose="hook", line=t.text, caption=t.text)
-                    for k, t in enumerate(titles)]})
+                question = quote_input(req.product, quotes.quotes)
+                about_title = pool.submit(_make_title, ctx, req, quotes.quotes) if ctx.rules.finish else None  # from the final words, meanwhile
                 checked = ComplianceAgent().run_cached(question, ctx.models, ctx.store)
-                bad = {f.seq - TITLE_SEQ for f in checked.output.findings if f.seq >= TITLE_SEQ}
-                titles = [t for k, t in enumerate(titles) if k not in bad]
-                answer = checked.output.model_copy(update={"findings": [f for f in checked.output.findings
-                                                                        if f.seq < TITLE_SEQ]})
+                answer = checked.output
                 entries.append(trace("select_quotes", checked))
+                if about_title:
+                    idea, more = about_title.result()
+                    entries += more
             except AgentFailed as e:
                 flags.append(f"compliance_model_unavailable:{e}")
-            fixed, caption_entry = captions.result()
-            entries += [caption_entry] if caption_entry else []
+            fixed, caption_entries = captions.result()
+            entries += caption_entries
             fixes = [f for f in answer.findings if f.severity == "fix"] if answer else []
             if best is None or len(fixes) < best[0]:
                 best = (len(fixes), quotes, answer, result, fixed, prefetch)
             if answer is None or not fixes or n == rounds:
                 break
-            shorter = _without(inp, quotes, answer, {f.seq for f in fixes})
+            shorter = _without(inp, clauses.lines, quotes, answer, {f.seq for f in fixes})
             if not shorter and not ctx.limits.repick_flagged_lines:  # to the reviewer, as a finding
                 break
             if shorter:
@@ -289,17 +390,349 @@ def select_quotes(state: RunState, runtime: Runtime[RunContext]) -> dict:
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     _, quotes, answer, result, fixed, _ = best
+    if req.options.different and (same := _share_used(ctx, req, quotes.quotes, {c.i: c for c in clauses.lines})) > SAME:
+        flags.append(f"same_as_earlier:{same:.0%}")
+    _remember_lines(ctx, req, quotes.quotes, {c.i: c for c in clauses.lines})
     flags += warning_flags("select_quotes", result)  # of the pick that goes on
-    if titles and answer is not None:  # checked: the first one left
-        quotes = quotes.model_copy(update={"title": titles[0].text, "title_style": titles[0].style})
-        recent = [x for x in _recent_titles(ctx) if x["product"] != req.product.name]
-        ctx.store.put_cached(TITLES_KEY, {"titles": [{"product": req.product.name, "style": titles[0].style,
-                                                      "text": titles[0].text}, *recent][:12]})
+    if idea and idea.line not in {q.text for q in quotes.quotes}:
+        idea = None  # the line it stands on was left out since
+    if idea:
+        quotes = quotes.model_copy(update={"title": "\n".join(idea.rows), "title_style": idea.style,
+                                           "title_accent": idea.accent, "title_look": idea.look})
+    flags.append(f"title:{idea.style}" if idea else "title:none")
     out = {"quotes": ctx.store.put("quotes", quotes),
             "quotes_vetted": ctx.store.put("vetted", vetted(quotes.quotes, answer)) if answer else None,
-            "proofread": ctx.store.put("proofread", fixed) if fixed and (fixed.captions or fixed.cues) else None,
+            "proofread": ctx.store.put("proofread", fixed) if fixed and (fixed.captions or fixed.cues or fixed.halves) else None,
             "trace": entries, "flags": list(dict.fromkeys(flags)), "next_replay": False}
     return _or_next_replay(ctx, state, req, quotes, {c.i: c for c in clauses.lines}, out)
+
+
+GOOD_ENOUGH_HOOK = 3  # of two picks, the better opening: below this a third is asked for
+
+
+def _wrong(notes: list[str]) -> list[str]:
+    return [n for n in notes if n.startswith(("weak_hook", "polish_short", "polish_not"))]
+
+
+def _worth(notes: list[str]) -> tuple[int, int]:
+    """Fewer problems, then the stronger opening. A polish that failed altogether comes last."""
+    hook = next((int(n.split(":")[1][0]) for n in notes if n.startswith("weak_hook")), 5)
+    hard = [n for n in _wrong(notes) if not n.startswith("weak_hook")]
+    return -len(hard) - 5 * any(n.startswith("polish_failed") for n in notes), hook
+
+
+LOOKS = ("slant", "bold", "stack", "wide")  # how a title is drawn, in turn
+
+
+class _Title(NamedTuple):
+    style: str
+    rows: list[str]
+    accent: str
+    line: str  # the spoken line it stands on
+    look: str
+
+
+def _make_title(ctx: RunContext, req, quotes: list) -> tuple:
+    """(the opening title or None, trace entries): written on the final words, judged by another, checked for
+    compliance. Anything short of a strong hook on a real selling point is no title."""
+    r, entries = ctx.rules, []
+    lines = [TitleLine(seq=q.seq, text=q.text) for q in quotes]
+    recent = [x for x in _recent_titles(ctx) if x.get("run") != req.run_id]
+    inp = TitleInput(product=req.product, lines=lines, recent=[f"{x['style']}|{x['text']}" for x in recent][:8],
+                     banned_words=r.banned_words, banned_word_exceptions=r.banned_word_exceptions, claim_terms=r.claim_terms,
+                     order_talk=r.order_talk)
+    try:
+        wrote = _again(lambda: TitleAgent().run_cached(inp, ctx.models, ctx.store))
+        ideas = wrote.output.titles
+        entries.append(trace("select_quotes", wrote))
+        if not ideas:
+            return None, entries
+        judged = _again(lambda: TitleJudgeAgent().run_cached(TitleJudgeInput(
+            product=req.product, lines=lines, titles=[NumberedTitle(n=k, text=x.text) for k, x in enumerate(ideas, 1)]),
+            ctx.models, ctx.store))
+        entries.append(trace("select_quotes", judged))
+        best = chosen_title(ideas, judged.output)
+        if best is None:
+            return None, entries
+        question = quote_input(req.product, quotes).model_copy(update={"shots": [
+            ReviewShot(seq=TITLE_SEQ, purpose="hook", line=best.text, caption=best.text)]})
+        checked = _again(lambda: ComplianceAgent().run_cached(question, ctx.models, ctx.store))
+        entries.append(trace("select_quotes", checked))
+        if any(f.severity == "fix" for f in checked.output.findings):
+            return None, entries
+    except Exception:  # noqa: BLE001  a video without a title is fine
+        return None, entries
+    with _used_lock:
+        recent = [x for x in _recent_titles(ctx) if x.get("run") != req.run_id]
+        used = [x.get("look") for x in recent[:len(LOOKS) - 1]]
+        look = next((k for k in LOOKS if k not in used and (k != "stack" or len(best.rows) == 2)), "bold")
+        ctx.store.put_cached(TITLES_KEY, {"titles": [{"product": req.product.name, "run": req.run_id, "style": best.style,
+                                                      "text": best.text, "look": look}, *recent][:12]})
+    return _Title(best.style, best.rows, best.accent, next(x.text for x in lines if x.seq == best.seq), look), entries
+
+
+THIN_FOR_S = 7 * 86400
+
+
+def thin_key(product: str, asset_id: str) -> str:
+    return "thin-" + content_hash([product, asset_id])
+
+
+def _best_of(ctx: RunContext, req, clauses: Transcript, inp: SelectInput, rows: list[dict], clean, one_attempt, stuck=frozenset()):
+    """(pick, narration, titles, notes, trace entries, flags): several complete narrations, the best by 旁白评审; None
+    when none could be made (then one is made the old way)."""
+    sat = sessions(inp, rows, ctx.limits.versions)
+    if not sat:
+        return None
+    asks = [_only(inp, s).model_copy(update={"take": inp.take + k}) for k in range(ctx.limits.versions) for s in sat]
+    asks = asks[:ctx.limits.versions]
+
+    def make(ask):
+        try:
+            if ctx.limits.phrases and clean is not None:
+                return _cut(ctx, req, clauses, ask, clean, stuck)
+            pick = one_attempt.run_cached(ask, ctx.models, ctx.store)
+            narration, *rest = _polish(ctx, req, clauses, to_quotes(ask, pick.output), inp.risky, clean)
+            return pick, _clean_sounding(ctx, clauses, narration), *rest
+        except Exception:  # noqa: BLE001  the others may do
+            return None
+
+    with ThreadPoolExecutor(max_workers=len(asks)) as pool:
+        both = [(m, a) for m, a in zip(pool.map(make, asks), asks, strict=True) if m]
+    made = [m for m, _ in both]
+    entries = [x for pick, _, _, more, _ in made for x in (trace("select_quotes", pick), *more)]
+    good = [m for m in made if m[1].polished and not any(n.startswith(("polish_short", "polish_not", "polish_failed"))
+                                                          for n in m[4])]
+    if not good:
+        return None
+    asks_of = [a for m, a in both if any(m is g for g in good)]
+    by_i = {c.i: c for c in clauses.lines}
+
+    clear = getattr(ctx.frames, "clear", None)
+    quiet = getattr(ctx.asr, "quietest", None)
+
+    def is_clear(ids) -> bool:
+        return not clear or clear(clauses.asset_id, cut_points(by_i, list(ids), ctx.rules, quiet, clauses.asset_id)[0])
+
+    refused: list[str] = []
+
+    def line(seq, ids):
+        return VersionLine(seq=seq, picture=seen_clear.get(tuple(ids), True), clauses=[Clause(
+            i=i, text=by_i[i].text, s=round((by_i[i].end_ms - by_i[i].start_ms) / 1000, 1), start=i not in stuck and (clean is None or i in clean[0]),
+            end=i not in stuck and (clean is None or i in clean[1])) for i in ids])
+
+    lo, hi = req.options.target_ms
+    # a cut list opens on its own passage's strongest phrase, as the published videos do
+    openings = [] if ctx.limits.phrases and clean is not None else _openings(ctx, inp, clauses, rows, clean)
+    todo = list(dict.fromkeys([tuple(q.line_ids) for m in good for q in m[1].quotes] + [tuple(ids) for ids, _ in openings]))
+    with ThreadPoolExecutor(max_workers=6) as pool:  # how each line starts to look: only a clear one may open
+        seen_clear = dict(zip(todo, pool.map(is_clear, todo), strict=True))
+    question = JudgeInput(product=req.product, seconds=(enough_ms(ctx, req) / 1000, hi / 1000), versions=[
+        Version(n=k, lines=[line(q.seq, q.line_ids) for q in m[1].quotes]) for k, m in enumerate(good, 1)],
+        openings=[line(k, ids) for k, (ids, _) in enumerate(openings, 1)])
+    flags = [f"versions:{len(good)}/{len(asks)}"]
+    for round_ in (1, 2):  # the final review may send it back once
+        judged_ok = False
+        try:
+            judged = _again(lambda q=question: JudgeAgent().run_cached(q, ctx.models, ctx.store))
+        except Exception as e:  # noqa: BLE001
+            flags.append(f"judge_unavailable:{type(e).__name__}")
+            pick, quotes, titles, _, notes = good[0]
+        else:
+            judged_ok = True
+            entries.append(trace("select_quotes", judged))
+            out = judged.output
+            pick, quotes, titles, _, notes = good[out.best - 1]
+            s = next(x for x in out.scores if x.n == out.best)
+            flags.append(f"judged:hook{s.hook} clear{s.clear} flow{s.flow} sell{s.sell} ending{s.ending}")
+            source = {("version", q.seq): q for q in quotes.quotes}
+            made = []
+            for n, c in enumerate(out.edit, 1):
+                base = source.get((c.source, c.seq), quotes.quotes[0])
+                ids = list(range(c.first, c.last + 1))
+                made.append(base.model_copy(update={
+                    "seq": n, "line_ids": ids, "text": "".join(by_i[i].text for i in ids),
+                    "role": "opening" if n == 1 else "ending" if n == len(out.edit) else "middle",
+                    "point": base.point if c.source == "version" else "开头"}))
+            quotes = quotes.model_copy(update={"quotes": made})
+            notes = [x for x in notes if not x.startswith(("weak_hook", "polish_"))]  # it is another narration now
+        quotes, entry, more = _final_review(ctx, req, clauses, quotes)
+        entries += [entry] if entry else []
+        rough = _rough(ctx, clauses, quotes)  # every line listened to as it would be cut
+        if ctx.limits.phrases and clean is not None and rough:
+            best = out.best - 1 if judged_ok else 0
+            quotes, more = _cut_again(ctx, req, clauses, asks_of[best], clean, stuck, quotes, rough, refused)
+            break
+        if rough and round_ < 2:
+            more = [*more, *(f"narration:{q.text[:14]}：剪出来声音不干净" for q in quotes.quotes if q.seq in rough)]
+        elif rough:
+            quotes = _leave_out(ctx, req, clauses, quotes, list(rough))
+        if not any(f.startswith("narration:") for f in more) or round_ == 2:
+            break
+        refused += [f.partition(":")[2] for f in more]
+        question = question.model_copy(update={"refused": refused})
+    return pick, quotes, titles, notes, entries, flags + more
+
+
+CUT_AGAIN = 4
+
+
+def _cut_again(ctx: RunContext, req, clauses: Transcript, ask: SelectInput, clean, stuck, quotes, rough: dict, refused: list) -> tuple:
+    """(narration, flags): the same passage cut again without the places where no clean cut could be made, until every
+    line sounds right as it would be cut; the last try as it is otherwise (the quality check then refuses it)."""
+    stuck, refused, more = set(stuck), list(refused), []
+    for n in range(CUT_AGAIN):
+        for q in quotes.quotes:
+            note = rough.get(q.seq, "")
+            if note:
+                stuck |= {q.line_ids[0]} if "开头" in note else {q.line_ids[-1]} if "结尾" in note else set()
+                refused.append(f"{q.text[:14]}：{note or '声音不干净'}")
+        try:
+            quotes = _cut(ctx, req, clauses, ask, clean, frozenset(stuck), refused)[1]
+        except Exception as e:  # noqa: BLE001
+            return _leave_out(ctx, req, clauses, quotes, list(rough)), [f"cut_again_failed:{type(e).__name__}"]
+        quotes, _, more = _final_review(ctx, req, clauses, quotes)
+        rough = _rough(ctx, clauses, quotes)
+        if not rough and not any(f.startswith("narration:") for f in more):
+            return quotes, [*more, f"cut_again:{n + 1}"]
+        refused += [f.partition(":")[2] for f in more if f.startswith("narration:")]
+    return _leave_out(ctx, req, clauses, quotes, list(rough)), [*more, f"cut_again:{CUT_AGAIN}"]
+
+
+def _rough(ctx: RunContext, clauses: Transcript, quotes) -> dict[int, str]:
+    """{line: what is wrong} for the lines that don't sound like their words as cut."""
+    by_i, quiet = {c.i: c for c in clauses.lines}, getattr(ctx.asr, "quietest", None)
+    heard = listen_to(ctx, [(q.seq, q.asset_id, cut_points(by_i, q.line_ids, ctx.rules, quiet, q.asset_id), q.text)
+                            for q in quotes.quotes])
+    return {seq: r["note"] or "听不清" for seq, r in heard.items() if r["status"] in NOT_CLEAN}
+
+
+def _final_review(ctx: RunContext, req, clauses: Transcript, quotes) -> tuple:
+    """(the narration without the lines that may not stay, trace entry, flags): read once, as a viewer hears it. What
+    is left wrong and can't be dropped is said so: a `narration:` flag, which the quality check refuses."""
+    ask = ReviewInput(product=req.product, lines=[FinalLine(seq=q.seq, text=q.text) for q in quotes.quotes])
+    try:
+        got = _again(lambda: ReviewAgent().run_cached(ask, ctx.models, ctx.store))
+    except Exception as e:  # noqa: BLE001
+        return quotes, None, [f"narration_unreviewed:{type(e).__name__}"]
+    wrong = {x.seq: x for x in got.output.lines if not x.ok}
+    kept = _leave_out(ctx, req, clauses, quotes, list(wrong))
+    text = {q.text for q in kept.quotes}
+    left = [f"narration:{q.text[:14]}：{wrong[q.seq].kind} {wrong[q.seq].why}" for q in quotes.quotes
+            if q.seq in wrong and q.text in text]
+    return kept, trace("select_quotes", got), left
+
+
+def _leave_out(ctx: RunContext, req, clauses: Transcript, quotes, cut: list[int]):
+    """Without these lines, the shortest first, while the video stays long enough."""
+    by_i = {c.i: c for c in clauses.lines}
+
+    def ms(q):
+        return by_i[q.line_ids[-1]].end_ms - by_i[q.line_ids[0]].start_ms
+
+    kept = list(quotes.quotes)
+    for q in sorted((q for q in quotes.quotes if q.seq in cut), key=ms):
+        left = [x for x in kept if x is not q]
+        if len(left) >= 2 and sum(map(ms, left)) >= enough_ms(ctx, req):
+            kept = left
+    roles = ["opening", *["middle"] * (len(kept) - 2), "ending"] if len(kept) > 1 else ["opening"]
+    return quotes.model_copy(update={"quotes": [q.model_copy(update={"seq": n, "role": r})
+                                                for n, (q, r) in enumerate(zip(kept, roles, strict=True), 1)]})
+
+
+def _cut(ctx: RunContext, req, clauses: Transcript, ask: SelectInput, clean, stuck, refused=()):
+    """One passage → (cut list, narration, None, trace entries, notes), as `make` returns it."""
+    by_i = {c.i: c for c in ask.clauses}
+    lo, hi = req.options.target_ms
+    inp = CutInput(product=req.product, refused=list(refused), seconds=(enough_ms(ctx, req) / 1000, hi / 1000), phrases=[
+        Phrase(i=c.i, text=c.text, s=round((c.end_ms - c.start_ms) / 1000, 1), start=c.i in clean[0] and c.i not in stuck,
+               end=c.i in clean[1] and c.i not in stuck) for c in ask.clauses])
+    got = _again(lambda: CutAgent().run_cached(inp, ctx.models, ctx.store))
+    made: list = []
+    for c in got.output.cuts:
+        ids = list(range(c.first, c.last + 1))
+        if made and made[-1].line_ids[-1] + 1 == ids[0]:  # runs straight on: one piece of sound
+            ids = [*made.pop().line_ids, *ids]
+        made.append(Quote(seq=len(made) + 1, asset_id=clauses.asset_id, line_ids=ids, text="".join(by_i[i].text for i in ids),
+                          role="middle", point=c.fact or "卖点"))
+    made = [q.model_copy(update={"role": "opening" if n == 0 else "ending" if n == len(made) - 1 else "middle"})
+            for n, q in enumerate(made)]
+    return got, QuoteList(product=req.product.name, quotes=made, polished=True), None, [], []
+
+
+def _clean_sounding(ctx: RunContext, clauses: Transcript, quotes):
+    """The narration without the lines that don't sound like their words as cut: listened to now, while the other
+    versions are still being written, rather than after the video is built (then everything was made again)."""
+    by_i = {c.i: c for c in clauses.lines}
+    quiet = getattr(ctx.asr, "quietest", None)
+    lines = [(q.seq, q.asset_id, cut_points(by_i, q.line_ids, ctx.rules, quiet, q.asset_id), q.text) for q in quotes.quotes]
+    heard = listen_to(ctx, lines)
+    good = [q for q in quotes.quotes if heard.get(q.seq, {}).get("status") not in NOT_CLEAN]
+    return quotes.model_copy(update={"quotes": good}) if len(good) >= 2 else quotes
+
+
+MAX_OPENINGS = 24
+
+
+def _openings(ctx: RunContext, inp: SelectInput, clauses: Transcript, rows: list[dict], clean) -> list[tuple[list[int], str]]:
+    """Lines of this replay that could open the video: whole sentences, 1.2-5.5 s, the product in view, cut cleanly."""
+    r, out = inp.rules, []
+    offered = {c.i for c in inp.clauses}
+    for row in sorted(rows, key=lambda x: (x.get("voice") == "good", x.get("picture") == "good"), reverse=True):
+        if not row.get("complete") or row.get("usage") != "as_is" or row.get("picture") == "bad":
+            continue
+        ids = [c.i for c in clauses.lines if min(c.end_ms, row["end_ms"]) - max(c.start_ms, row["start_ms"])
+               > 0.6 * (c.end_ms - c.start_ms)]
+        if not ids or any(i in inp.risky or i not in offered for i in ids) or ids != list(range(ids[0], ids[-1] + 1)):
+            continue
+        by_i = {c.i: c for c in clauses.lines}
+        text, ms = "".join(by_i[i].text for i in ids), by_i[ids[-1]].end_ms - by_i[ids[0]].start_ms
+        if not 1200 <= ms <= 5500 or (clean and (ids[0] not in clean[0] or ids[-1] not in clean[1])):
+            continue
+        if any(w in text for w in r.banned_words):
+            continue
+        out.append((ids, text))
+    return out[:MAX_OPENINGS]
+
+
+def _clean(ctx: RunContext, clauses: Transcript) -> tuple[set[int], set[int]] | None:
+    """(clauses a quote may start at, may end at), measured in the sound; None when that can't be done."""
+    silent = _silences(ctx, clauses) if ctx.rules.finish else None
+    return clean_clauses(clauses.lines, silent) if silent is not None else None
+
+
+def _silences(ctx: RunContext, clauses: Transcript) -> list[tuple[int, int]] | None:
+    """Where she stops speaking in these clauses' stretches of the replay; None when it can't be measured."""
+    stops = getattr(ctx.asr, "stops", None)
+    if not stops or not clauses.lines:
+        return None
+    try:
+        ranges, cur = [], [clauses.lines[0].start_ms, clauses.lines[0].end_ms]
+        for c in clauses.lines[1:]:
+            if c.start_ms - cur[1] > 5000:
+                ranges.append(cur)
+                cur = [c.start_ms, c.end_ms]
+            cur[1] = max(cur[1], c.end_ms)
+        return stops(clauses.asset_id, [(max(0, a - 1000), b + 1000) for a, b in [*ranges, cur]])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def least_used_first(ctx: RunContext, product: str, videos: list) -> list:
+    """For another video of a product: the replays its last videos didn't come from, in pairs so that the richest
+    still comes first."""
+    earlier = [v["asset"] for v in _used(ctx, product)]
+    return sorted(videos, key=lambda v: earlier.count(v.asset_id) // 2)
+
+
+def thin_last(ctx: RunContext, product: str, videos: list) -> list:
+    """The product's replays, those that lately gave too little for a video at the end (2026-12-01: 平川漫叙 spent
+    75 s of every run finding that out again)."""
+    def thin(v):
+        known = ctx.store.get_cached(thin_key(product, v.asset_id))
+        return bool(known and time.time() - known["at"] < THIN_FOR_S)
+
+    return sorted(videos, key=thin)
 
 
 PICK_STATE = ("quotes", "quotes_vetted", "proofread", "clauses", "frame_tags", "blocks", "transcript")
@@ -318,10 +751,12 @@ def _or_next_replay(ctx: RunContext, state: RunState, req, quotes, by_i: dict, o
     mine = {"ms": total, "polished": quotes.polished, "state": {k: out[k] if k in out else state.get(k) for k in PICK_STATE}}
     best = mine if best is None or (quotes.polished, total) > (best.get("polished", False), best["ms"]) else best
     n = state.get("replay_n") or 0
-    enough = quotes.polished and total >= req.options.target_ms[0] * ctx.rules.bar.min_length_share + 500
+    enough = quotes.polished and total >= enough_ms(ctx, req)
     if enough or state.get("time_hint"):
         return out
     if n + 1 < len(req.source_videos) and not state.get("plan"):
+        if not req.options.different:  # thin only for want of unused lines says nothing about the replay
+            ctx.store.put_cached(thin_key(req.product.name, quotes.quotes[0].asset_id), {"at": time.time(), "ms": total})
         return {**out, "quotes": None, "next_replay": True, "replay_n": n + 1, "best_pick": best,
                 "flags": out["flags"] + [f"replay_too_thin:{total // 1000}s"]}
     return {**out, **best["state"], "best_pick": best}
@@ -332,14 +767,13 @@ PICK_AGAIN = {
     "polish_short": "去掉闲聊、尺码、重复之后只剩 {} 秒，不够长：换成别的、讲商品本身好在哪的完整句子，其余好的段保留",
     "polish_not_applied": "选的段里大部分是闲聊或半句话：重新选，只要讲商品本身好在哪的完整句子",
 }
+CAPTION_SPLIT_CHARS = 90
 TITLE_SEQ = 900  # the opening titles' numbers in the compliance question
 TITLES_KEY = "recent-titles"
 
 
 def _again(call, waits=(3, 10)):
     """`call()`, tried again after short waits: the relay drops a request now and then."""
-    import time
-
     from ..agents import AgentFailed
 
     for wait in (*waits, None):
@@ -357,7 +791,7 @@ def _recent_titles(ctx: RunContext) -> list[dict]:
     return (ctx.store.get_cached(TITLES_KEY) or {}).get("titles", [])
 
 
-def _polish(ctx: RunContext, req, clauses: Transcript, quotes, risky: dict | None = None) -> tuple:
+def _polish(ctx: RunContext, req, clauses: Transcript, quotes, risky: dict | None = None, clean=None) -> tuple:
     """(quotes, opening titles, trace entries, flags): 旁白打磨 over the pick. A failure leaves the pick as it is."""
     r = ctx.rules
     lines = clauses.lines
@@ -370,12 +804,11 @@ def _polish(ctx: RunContext, req, clauses: Transcript, quotes, risky: dict | Non
         near = [n for n in near if a <= n <= b or (n < a and lines[a].start_ms - lines[n].end_ms < 15_000)
                 or (n > b and lines[n].start_ms - lines[b].end_ms < 15_000)]
         context.append(QuoteContext(seq=q.seq, role=q.role, point=q.point, lines=[
-            Context(i=lines[n].i, text=lines[n].text, picked=a <= n <= b, ms=lines[n].end_ms - lines[n].start_ms,
+            Context(i=lines[n].i, text=lines[n].text, picked=a <= n <= b, can_start=clean is None or lines[n].i in clean[0],
+                    can_end=clean is None or lines[n].i in clean[1], ms=lines[n].end_ms - lines[n].start_ms,
                     pause_after_ms=min(2000, max(0, lines[n + 1].start_ms - lines[n].end_ms)) if n + 1 < len(lines) else 2000)
             for n in near]))
     inp = PolishInput(product=req.product, quotes=context, target_ms=req.options.target_ms,
-                      recent_titles=[f"{x['style']}|{x['text']}" for x in _recent_titles(ctx)
-                                     if x["product"] != req.product.name][:8],
                       claim_terms=r.claim_terms, banned_words=r.banned_words,
                       banned_word_exceptions=r.banned_word_exceptions, order_talk=r.order_talk,
                       chat_phrases=r.chat_phrases, risky=risky or {},
@@ -390,22 +823,59 @@ def _polish(ctx: RunContext, req, clauses: Transcript, quotes, risky: dict | Non
     if made:
         by_i = {c.i: c for c in lines}
         total = sum(by_i[q.line_ids[-1]].end_ms - by_i[q.line_ids[0]].start_ms for q in made.quotes)
-        if total < req.options.target_ms[0] * r.bar.min_length_share + 500:
+        if total < enough_ms(ctx, req):
             notes.append(f"polish_short:{total // 1000}")
     if result.output.hook_score <= WEAK_HOOK:
         notes.append(f"weak_hook:{result.output.hook_score}分，{result.output.hook_problem or '泛泛介绍'}")
-    return made or quotes, ranked_titles(inp, result.output), [trace("select_quotes", result)], notes
+    return made or quotes, None, [trace("select_quotes", result)], notes
 
 
-def _proofread(ctx: RunContext, req, quotes) -> tuple:
-    """(Proofread or None, trace entry or None). A failure leaves the captions as transcribed."""
-    inp = CaptionInput(product=req.product, lines=[CaptionLine(seq=q.seq, text=q.text) for q in quotes],
-                       known_fixes=ctx.rules.caption_fixes, max_chars=ctx.rules.caption_cue_chars)
+def _proofread(ctx: RunContext, req, quotes, by_i: dict | None = None) -> tuple:
+    """(Proofread or None, trace entries). A failure leaves the captions as transcribed."""
+    lines = [CaptionLine(seq=q.seq, text=q.text) for q in quotes]
+    # in two halves at once (the lines don't depend on each other): the wait is for the longer half only
+    total, half, seen = sum(len(x.text) for x in lines), [], 0
+    for x in lines:
+        if seen and seen * 2 >= total:
+            break
+        half.append(x)
+        seen += len(x.text)
+    groups = [g for g in (half, lines[len(half):]) if g] if total > CAPTION_SPLIT_CHARS else [lines]
+    inputs = [CaptionInput(product=req.product, lines=g, known_fixes=ctx.rules.caption_fixes,
+                           max_chars=ctx.rules.caption_cue_chars) for g in groups]
+
+    def ask(inp):
+        return _again(lambda: CaptionAgent().run_cached(inp, ctx.models, ctx.store))
+
     try:
-        result = _again(lambda: CaptionAgent().run_cached(inp, ctx.models, ctx.store))
+        with ThreadPoolExecutor(max_workers=len(inputs)) as pool:
+            results = list(pool.map(ask, inputs))
     except Exception:  # noqa: BLE001
-        return None, None
-    return proofread(inp, result.output), trace("select_quotes", result)
+        return None, []
+    done = [proofread(i, r.output) for i, r in zip(inputs, results, strict=True)]
+    fixed = Proofread(captions={k: v for p in done for k, v in p.captions.items()},
+                      cues={k: v for p in done for k, v in p.cues.items()})
+    entries = [trace("select_quotes", r) for r in results]
+    if by_i is None or not ctx.rules.finish:
+        return fixed, entries
+    # a second reader: are the lines whole, and the captions broken where one breathes? (断句审核)
+    ask_about = BreaksInput(max_chars=ctx.rules.caption_cue_chars, lines=[
+        BreakLine(seq=q.seq, text=fixed.captions.get(q.text, q.text), cues=fixed.cues.get(fixed.captions.get(q.text, q.text), []),
+                  before=by_i[q.line_ids[0] - 1].text[-12:] if q.line_ids[0] - 1 in by_i else "",
+                  after=by_i[q.line_ids[-1] + 1].text[:12] if q.line_ids[-1] + 1 in by_i else "") for q in quotes])
+    try:
+        judged = _again(lambda: BreaksAgent().run_cached(ask_about, ctx.models, ctx.store))
+    except Exception:  # noqa: BLE001  the code rules still hold (words.py), and the quality check
+        return fixed, entries
+    by_seq = {q.seq: q.text for q in quotes}
+    cues, halves = dict(fixed.cues), {}
+    for x in judged.output.lines:
+        text = by_seq[x.seq]
+        if len(x.cues) > 1:
+            cues[fixed.captions.get(text, text)] = x.cues
+        if not (x.start_ok and x.end_ok):
+            halves[text] = ("开头" if not x.start_ok else "结尾") + f"断在半句话里「{x.problem}」"
+    return fixed.model_copy(update={"cues": cues, "halves": halves}), [*entries, trace("select_quotes", judged)]
 
 
 SHORTLIST_LINES = 56
@@ -443,8 +913,15 @@ def _shortlist(inp: SelectInput, rows: list[dict]) -> list[Line]:
 
 
 def _pick(ctx, inp, rows, agent, one_attempt, *, use_shortlist):
+    """(the pick, a second one or None as a future, trace entries, flags). Two are asked for at once: from the
+    shortlist and from the whole transcript (2026-12-01: up to four picks one after another, 20-40 s each). The
+    first good one is used, the other stays in hand for when the polish finds its opening weak."""
     lines = _shortlist(inp, rows) if use_shortlist else []
     entries, flags = [], []
+    if ctx.limits.two_picks and not inp.rework_notes:
+        return _two_picks(ctx, inp, lines, agent, one_attempt, rows)
+    if inp.rework_notes and ctx.rules.finish and (near := sessions(inp, rows, 1)):
+        inp = _only(inp, near[0])
     if lines:
         ids = {c.i for c in lines}
         compact = inp.model_copy(update={"clauses": lines, "risky": {i: v for i, v in inp.risky.items() if i in ids},
@@ -454,12 +931,146 @@ def _pick(ctx, inp, rows, agent, one_attempt, *, use_shortlist):
             picked = one_attempt.run_cached(compact, ctx.models, ctx.store)
             entries.append(trace("select_quotes", picked))
             if not agent.worth_a_retry(picked.warnings):
-                return picked, entries, [f"quote_shortlist:{len(lines)}/{len(inp.clauses)}"]
+                return picked, None, entries, [f"quote_shortlist:{len(lines)}/{len(inp.clauses)}"]
         except AgentFailed:
             pass  # The existing full-transcript picker can still recover an unusable model answer.
         flags.append("quote_shortlist_fallback")
     result = agent.run_cached(inp, ctx.models, ctx.store)
-    return result, [*entries, trace("select_quotes", result)], flags
+    return result, None, [*entries, trace("select_quotes", result)], flags
+
+
+# What the polish mends in the pick anyway (it checks the same rules on every quote it keeps): asking for another
+# pick first cost 15-25 s in half the runs (2026-12-01).
+POLISH_MENDS = ("口头禅", "未核实的材质", "是在说商品的缺点", "剪出来像从半句开始", "尺码/下单话术", "审核会打回", "太碎", "秒，最多", "说了两遍",
+                "段，最多", "第一句以连接词开头", "结尾只有")
+
+
+def _left_after_polish(ctx: RunContext, agent, inp, picked) -> list[str]:
+    """The pick's problems worth another pick."""
+    left = agent.worth_a_retry(picked.warnings)
+    if not ctx.rules.finish:
+        return left
+    total = sum(quote_ms(inp, q) for q in picked.output.quotes)
+    enough = total >= inp.rules.target_ms[0] * ctx.rules.bar.min_length_share * 1.25
+    return [w for w in left if not any(m in w for m in POLISH_MENDS) and not (w.startswith("总时长") and enough)]
+
+
+SESSION_MS = (60_000, 90_000, 150_000, 300_000)  # tried in turn; one sitting: the same outfit, light, room sound and train of thought
+BUSY = "裤|裙|包|鞋|靴|衣架|手机|吃|喝|弯腰|俯身|低头|背对|转身离"  # what the frame tags say she is doing with something else
+SESSION_ROOM = 1.4  # usable speech a sitting needs, in shortest video lengths
+
+
+def sessions(inp: SelectInput, rows: list[dict], most: int = 2) -> list[list[Line]]:
+    """The stretches of the replay a whole video can come from, best first, apart from one another. An editor cuts one
+    sitting tighter; lines from minutes 102, 316 and 99 of a replay sound and look like clips stuck together
+    (2026-12-01 review; the published videos and the approved edit stay within a few minutes)."""
+    lines = inp.clauses
+    good = [(r["start_ms"], r["end_ms"], r.get("topic"), r.get("picture") == "good") for r in rows
+            if r.get("usage") in ("as_is", "voice_only") and r.get("complete")]
+    worth = {}
+    for c in lines:
+        hit = next((g for g in good if g[0] < c.end_ms and c.start_ms < g[1]), None)
+        ms = c.end_ms - c.start_ms
+        worth[c.i] = (ms * (1.0 if hit and hit[3] else 0.7 if hit else 0.0 if good else 0.6), hit[2] if hit else None)
+        if c.i in inp.risky:
+            worth[c.i] = (0.0, None)
+    for span in SESSION_MS:
+        if got := _sittings(inp, lines, worth, span, most):
+            return got
+    return []
+
+
+def _sittings(inp: SelectInput, lines: list[Line], worth: dict, span: int, most: int) -> list[list[Line]]:
+    found = []
+    tags = sorted(inp.tags, key=lambda t: t.at_ms) if getattr(inp, "tags", None) else []
+    for n, first in enumerate(lines):
+        part = []
+        for c in lines[n:]:
+            if c.end_ms - first.start_ms > span or (part and c.start_ms - part[-1].end_ms > 45_000):
+                break
+            part.append(c)
+        usable = sum(worth[c.i][0] for c in part)
+        topics = {worth[c.i][1] for c in part if worth[c.i][1]}
+        shown = [t for t in tags if part and part[0].start_ms <= t.at_ms <= part[-1].end_ms] if tags else []
+        looks = sum(t.product_visible == "clear" and t.same_item == "yes" and t.shot_type in ("look_full", "look_half")
+                    and not re.search(BUSY, t.action or "") for t in shown) / len(shown) if shown else 0.5
+        # half by what is said, half by what is seen: her in it, not handling something else
+        found.append((usable * (1 + 0.08 * min(5, len(topics))) * (0.4 + 0.6 * looks), usable, part))
+    out: list = []
+    for _, usable, part in sorted(found, key=lambda f: -f[0]):
+        if usable < inp.rules.target_ms[0] * SESSION_ROOM * (0.7 if out else 1.0):
+            continue
+        if all(part[0].start_ms > o[-1].end_ms or part[-1].end_ms < o[0].start_ms for o in out):
+            out.append(part)
+        if len(out) == most:
+            break
+    return out
+
+
+def _only(inp: SelectInput, lines: list[Line]) -> SelectInput:
+    ids = {c.i for c in lines}
+    return inp.model_copy(update={"clauses": lines, "risky": {i: v for i, v in inp.risky.items() if i in ids},
+                                  "pause_after": [i for i in inp.pause_after if i in ids],
+                                  "pause_before": [i for i in inp.pause_before if i in ids]})
+
+
+def _two_picks(ctx, inp, lines, agent, one_attempt, rows=()):
+    from concurrent.futures import FIRST_COMPLETED, wait
+
+    sat = sessions(inp, list(rows)) if ctx.rules.finish else []
+    if lines:
+        ids = {c.i for c in lines}
+        first = inp.model_copy(update={"clauses": lines, "risky": {i: v for i, v in inp.risky.items() if i in ids},
+                                       "pause_after": [i for i in inp.pause_after if i in ids],
+                                       "pause_before": [i for i in inp.pause_before if i in ids]})
+    else:
+        first = inp
+    second = inp.model_copy(update={"take": inp.take + 1}) if not lines else inp
+    if sat:  # one sitting each: two of them, or the best one twice
+        first = _only(inp, sat[0])
+        second = _only(inp, sat[1]) if len(sat) > 1 else first.model_copy(update={"take": inp.take + 1})
+        lines = sat[0]
+    pool = ThreadPoolExecutor(max_workers=2)
+    short = pool.submit(one_attempt.run_cached, first, ctx.models, ctx.store)
+    whole = pool.submit(one_attempt.run_cached, second, ctx.models, ctx.store)
+    pool.shutdown(wait=False)
+    flags, left, got, failed = [], {short, whole}, {}, []
+    while left:
+        done, left = wait(left, return_when=FIRST_COMPLETED)
+        for fut in sorted(done, key=lambda f: f is not short):
+            try:
+                got[fut] = fut.result()
+            except Exception as e:  # noqa: BLE001  the other one may do
+                failed.append(e)
+                continue
+            if not _left_after_polish(ctx, agent, inp, got[fut]):
+                other = whole if fut is short else short
+                note = [f"quote_shortlist:{len(lines)}/{len(inp.clauses)}"] if lines and fut is short else []
+                return got[fut], (None if other in got else other), [trace("select_quotes", got[fut])], note
+    entries = [trace("select_quotes", r) for r in got.values()]
+    if dropped := next((e for e in failed if not isinstance(e, AgentFailed)), None):
+        if not got:  # a lost connection, not a bad answer: the whole step is tried again
+            raise dropped
+    if not got:  # neither could be used: as before, with retries
+        result = agent.run_cached(inp.model_copy(update={"take": inp.take + 2}), ctx.models, ctx.store)
+        return result, None, [trace("select_quotes", result)], ["quote_picks_failed"]
+    # neither is good: the better one, corrected once
+
+    def score(r):
+        return agent.score(inp, r.output, r.warnings)
+
+    best = min(got.values(), key=score)
+    flags.append("quote_picks_retried")
+    base = (first if best is got.get(short) else second) if sat else inp
+    redo = base.model_copy(update={"rework_notes": best.warnings})
+    try:
+        again = one_attempt.run_cached(redo, ctx.models, ctx.store)
+        entries.append(trace("select_quotes", again))
+        if score(again) <= score(best):
+            best = again
+    except AgentFailed:
+        pass  # the better one stands
+    return best, None, entries, flags
 
 
 def _filed_sentences(ctx: RunContext, product: str, asset_id: str) -> list[dict]:
@@ -498,8 +1109,6 @@ def _risky_clauses(ctx: RunContext, product, clauses: Transcript, rows: list[dic
 
     verdicts = known(ctx.store, product, [r["text"] for r in rows])
     if missing := [r["text"] for r in rows if r["text"] not in verdicts]:
-        import threading
-
         threading.Thread(target=screen, args=(ctx.models, ctx.store, product, missing), daemon=True).start()
     out = {}
     for r in rows:
@@ -511,7 +1120,7 @@ def _risky_clauses(ctx: RunContext, product, clauses: Transcript, rows: list[dic
     return out
 
 
-def _without(inp, quotes, answer, drop: set[int]):
+def _without(inp, lines: list[Line], quotes, answer, drop: set[int]):
     """(quotes, answer) without the flagged middle lines, when what is left still reaches the shortest
     allowed length; else None."""
     from ..agents.compliance import ComplianceAnswer
@@ -519,7 +1128,7 @@ def _without(inp, quotes, answer, drop: set[int]):
     if not drop or any(q.seq in drop and q.role != "middle" for q in quotes.quotes):
         return None
     kept = [q for q in quotes.quotes if q.seq not in drop]
-    by_i = {c.i: c for c in inp.clauses}
+    by_i = {c.i: c for c in lines}  # all of them: the polish may take in lines the pick wasn't offered
     total = sum(by_i[q.line_ids[-1]].end_ms - by_i[q.line_ids[0]].start_ms for q in kept)
     if total < inp.rules.target_ms[0]:
         return None

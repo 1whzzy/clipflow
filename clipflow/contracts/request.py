@@ -66,7 +66,7 @@ class ScriptInput(Part):
 
 
 class RunOptions(Part):
-    target_ms: tuple[Ms, Ms] = (30_000, 45_000)
+    target_ms: tuple[Ms, Ms] = (17_000, 30_000)  # the published videos: 13-30 s, 19 in the middle
     max_shots: int = 12
     confirm_plan: bool = True  # pause for a human to confirm the plan (can be turned off)
     allow_substitute: bool = False  # may use footage of another color when the right one is missing
@@ -80,6 +80,8 @@ class RunOptions(Part):
     # 商品特写版: lines about fabric, colour or cut play over close-up footage of the product (up to two thirds
     # the shots; the opening starts on her), the anchor's voice under them. Off: her live picture wherever it works
     closeups: bool = True
+    # 换一条：unlike the videos of this product already made (other lines, above all another opening)
+    different: bool = False
 
 
 class RunRequest(Contract):

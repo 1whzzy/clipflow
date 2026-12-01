@@ -17,22 +17,27 @@ finished video needs the product found in the replay and the picture understood.
 """
 from .assets import AssetAgent
 from .base import Agent, AgentFailed, AgentResult, Attempt
+from .breaks import BreaksAgent
 from .captions import CaptionAgent
 from .compliance import ComplianceAgent
+from .cut import CutAgent
 from .feedback import FeedbackAgent
+from .judge import JudgeAgent, ReviewAgent
 from .locate import LocateAgent
 from .polish import PolishAgent
 from .script import PrepareScriptAgent, SelectQuotesAgent
 from .selling import SellingAgent
 from .sentences import SentenceAgent
 from .storyboard import StoryboardAgent
+from .titles import TitleAgent, TitleJudgeAgent
 from .vision import VisionAgent
 
 # business agent → its task classes (脚本生成 has one task per mode)
 AGENTS: dict[str, tuple[type[Agent], ...]] = {
     "商品定位": (LocateAgent, SentenceAgent),
     "画面理解": (VisionAgent,),
-    "脚本生成": (SelectQuotesAgent, PolishAgent, PrepareScriptAgent, CaptionAgent),
+    "脚本生成": (SelectQuotesAgent, PolishAgent, PrepareScriptAgent, CaptionAgent, BreaksAgent, JudgeAgent, ReviewAgent,
+             TitleAgent, TitleJudgeAgent, CutAgent),
     "卖点匹配": (SellingAgent,),
     "素材召回": (AssetAgent,),
     "分镜生成": (StoryboardAgent,),
@@ -41,7 +46,7 @@ AGENTS: dict[str, tuple[type[Agent], ...]] = {
 }
 
 __all__ = [
-    "AGENTS", "Agent", "AgentFailed", "AgentResult", "AssetAgent", "Attempt", "CaptionAgent", "ComplianceAgent",
-    "FeedbackAgent",
-    "LocateAgent", "PolishAgent", "PrepareScriptAgent", "SelectQuotesAgent", "SellingAgent", "SentenceAgent", "StoryboardAgent", "VisionAgent",
+    "AGENTS", "Agent", "AgentFailed", "AgentResult", "AssetAgent", "Attempt", "BreaksAgent", "CaptionAgent", "ComplianceAgent", "CutAgent",
+    "FeedbackAgent", "JudgeAgent", "ReviewAgent",
+    "LocateAgent", "PolishAgent", "PrepareScriptAgent", "SelectQuotesAgent", "SellingAgent", "SentenceAgent", "StoryboardAgent", "TitleAgent", "TitleJudgeAgent", "VisionAgent",
 ]

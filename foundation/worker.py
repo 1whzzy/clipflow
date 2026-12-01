@@ -2,7 +2,8 @@ r"""The worker process: claim a task, run its workflow, record what happened (de
 
     .\.venv\Scripts\python.exe -m foundation.worker --types echo
 
-One task at a time per process; run more processes for more parallel tasks. A task waiting for a
+A process runs `parallel` tasks at once, each in its own thread (a workflow says how many it can share its
+models between; 1 unless it does), and `--parallel` overrides it. A task waiting for a
 person holds no worker: the worker records the question and moves on; whoever answers makes the
 task pending again and any worker resumes it. A separate heartbeat
 thread renews the lease while the workflow runs, so a long step (a 3-minute render) never loses it.
@@ -114,12 +115,13 @@ class Heartbeat(threading.Thread):
 class Worker:
     def __init__(self, repo: TaskRepository, registry: Registry, storage: LocalStorage, types: Sequence[str], *,
                  lease_s: float = 60, heartbeat_s: float = 10, poll_s: float = 5, reconcile_s: float = 15,
-                 name: str | None = None):
+                 name: str | None = None, warms: bool = True):
         if heartbeat_s * 3 > lease_s:
             raise ValueError("the lease must survive at least two missed heartbeats (lease_s >= 3 * heartbeat_s)")
         self.repo, self.registry, self.storage, self.types = repo, registry, storage, list(types)
         self.lease_s, self.heartbeat_s, self.poll_s, self.reconcile_s = lease_s, heartbeat_s, poll_s, reconcile_s
         self.name = name or f"{socket.gethostname()}:{os.getpid()}"
+        self.warms = warms
         self._last_reconcile = 0.0
         self.current_task: str | None = None
 
@@ -145,7 +147,8 @@ class Worker:
         log.info("worker %s serving %s", self.name, self.types)
         presence = threading.Thread(target=self._presence, args=(stop,), name="presence", daemon=True)
         presence.start()
-        threading.Thread(target=self._warm, name="warm-up", daemon=True).start()
+        if self.warms:
+            threading.Thread(target=self._warm, name="warm-up", daemon=True).start()
         try:
             self._loop(stop, listener)
         finally:
@@ -267,26 +270,50 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - exercised 
     p.add_argument("--lease", type=float, default=60)
     p.add_argument("--heartbeat", type=float, default=10)
     p.add_argument("--poll", type=float, default=5)
+    p.add_argument("--parallel", type=int, help="tasks at once (default: what the workflows served allow)")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     s = PlatformSettings.load()
     schema = valid_schema(args.schema or s.schema)
-    pool = open_pool(s.database_url, schema, max_size=4)
+    types = [t.strip() for t in args.types.split(",") if t.strip()]
+    registry = Registry()  # one for all threads: the workflows' models are loaded once
+    parallel = args.parallel or parallel_of(registry, types)
+    pool = open_pool(s.database_url, schema, max_size=2 + 2 * parallel)
     check(pool)
     dispatcher = PostgresDispatcher(s.database_url, schema)
-    worker = Worker(TaskRepository(pool, dispatcher), Registry(), LocalStorage(s.files_dir),
-                    [t.strip() for t in args.types.split(",") if t.strip()],
-                    lease_s=args.lease, heartbeat_s=args.heartbeat, poll_s=args.poll)
+    name = f"{socket.gethostname()}:{os.getpid()}"
+    workers = [Worker(TaskRepository(pool, dispatcher), registry, LocalStorage(s.files_dir), types,
+                      lease_s=args.lease, heartbeat_s=args.heartbeat, poll_s=args.poll,
+                      name=name if n == 0 else f"{name}#{n + 1}", warms=n == 0) for n in range(parallel)]
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    listener = dispatcher.listener()
+    listeners = [dispatcher.listener() for _ in workers]
+    others = [threading.Thread(target=w.run, args=(stop, ear), name=w.name, daemon=True)
+              for w, ear in zip(workers[1:], listeners[1:], strict=True)]
     try:
-        worker.run(stop, listener)
+        for t in others:
+            t.start()
+        workers[0].run(stop, listeners[0])
     finally:
-        listener.close()
+        stop.set()
+        for t in others:
+            t.join(timeout=args.poll + 10)
+        for ear in listeners:
+            ear.close()
         pool.close()
     return 0
+
+
+def parallel_of(registry: Registry, types: Sequence[str]) -> int:
+    """How many tasks these workflows can run side by side in one process (their `parallel`, 1 by default)."""
+    allowed = []
+    for t in types:
+        try:
+            allowed.append(int(getattr(registry.load(t), "parallel", 1)))
+        except Exception:  # noqa: BLE001  unknown here: claiming it reports why
+            allowed.append(1)
+    return max(1, min(allowed, default=1))
 
 
 if __name__ == "__main__":

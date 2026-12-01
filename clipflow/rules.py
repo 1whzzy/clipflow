@@ -24,7 +24,7 @@ PICK_CHECKS = {
 }
 MUST_FIX = {
     "rule.banned_word", "rule.price_unverified", "rule.price_mismatch", "rule.unverified_claim",
-    "rule.caption_edit", "rule.too_short", "rule.order_talk",
+    "rule.caption_edit", "rule.too_short", "rule.order_talk", "rule.edges",
 }
 # A plan under this share of the shortest allowed length isn't a video: the replay simply doesn't
 # talk about the product long enough (2026-11-27: a 4 s "video" from a replay part with one mention).

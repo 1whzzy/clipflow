@@ -79,6 +79,7 @@ class SelectInput(BaseModel):
     # starts and ends cleanly; elsewhere she runs straight on and the cut is heard (2026-11-28 review)
     pause_after: list[int] = []
     pause_before: list[int] = []
+    take: int = 0  # another answer to the same question (the picker's answers vary; the second is kept in hand)
 
 
 class PickedQuote(BaseModel):
@@ -136,7 +137,7 @@ class SelectQuotesAgent(Agent[SelectInput, SelectAnswer]):
     text_fields = {"clauses": clause_text}
     # 452 frame tags were 21,800 characters of a 温润素言 pick, six times the anchor's words: the model now
     # gets one word per clause (what the picture shows while it is said); code keeps the tags
-    hidden_fields = {"tags", "pause_after", "pause_before"}
+    hidden_fields = {"tags", "pause_after", "pause_before", "take"}
 
     def format_line(self, name, fmt, item, inp):
         if name != "clauses":
@@ -165,7 +166,7 @@ class SelectQuotesAgent(Agent[SelectInput, SelectAnswer]):
 
     # editorial preferences a reviewer can judge at a glance: a note, not another 20-45 s pick
     # (2026-11-28: a third attempt only to merge 「蓝色衬肤」 and 「蓝色配搭」 into one point)
-    MINOR = ("中段讲了", "出现了", "没有停顿", "跳了")
+    MINOR = ("犹豫/口头禅", "缺点", "直播间里成立", "尺码/下单话术", "编号", "削弱", "预告了", "剪出来像从半句开始", "中段讲了", "出现了", "没有停顿", "跳了")
 
     def worth_a_retry(self, warnings):
         return [w for w in warnings if not any(m in w for m in self.MINOR)]

@@ -11,6 +11,7 @@ import re
 from pydantic import BaseModel
 
 from ..contracts import Product
+from ..words import one_word
 from .base import Agent
 
 PUNCT = r"[\s，。！？、,.!?；;：:“”\"'…~～]"
@@ -103,12 +104,56 @@ OPEN_ENDS = ("那种", "这种", "一种", "非常", "特别", "超级", "比较
              "不是", "是那", "去配", "可以去")
 OPEN_CHARS = "那这哪很最更太把被给跟和与在从为将让叫使比所如因但而并且才又正不没每各"
 WHOLE = ("暖和", "柔和", "温和", "缓和", "高跟", "平跟", "粗跟", "细跟", "反正", "认为")  # end like the above but are complete
+NEW_CLAUSE = ("所以", "但是", "然后", "因为", "而且", "如果", "不过")
+COMPLETE_ENDS = ("一点点", "有一点", "有点", "一个", "那种", "这种")
+SHORT_OPEN = "是还你我它他她也又就会能要去来有在那这"
 CLOSED_STARTS = "的了吗呢吧啊呀们种些"
 
 
 def splits_phrase(a: str, b: str) -> bool:
     a, b = _bare(a), _bare(b)
-    return bool(a and b) and ((a[-1] in OPEN_CHARS and not a.endswith(WHOLE)) or a.endswith(OPEN_ENDS) or b[0] in CLOSED_STARTS)
+    if b.startswith(NEW_CLAUSE) and a.endswith(COMPLETE_ENDS):  # 「又加了一点点 / 所以你穿起来…」: two clauses
+        return False
+    if not a or not b:
+        return False
+    if one_word(a, b):
+        return True
+    if len(a) <= 3 and a[-1] in SHORT_OPEN:  # 「它还 / 不是那种…」「它是 / 那种很像…」「然后你 / 下面…」
+        return True
+    return (a[-1] in OPEN_CHARS and not a.endswith(WHOLE)) or a.endswith(OPEN_ENDS) or (
+        b[0] in CLOSED_STARTS or b.startswith("一点的"))
+
+
+def bad_breaks(cues: list[str]) -> list[tuple[str, str]]:
+    return [(a, b) for a, b in zip(cues, cues[1:]) if splits_phrase(a, b)]
+
+
+def break_again(cues: list[str], max_chars: int) -> list[str]:
+    """The same characters in pieces without a bad break, as near the given pieces as possible; the given ones
+    when there is no better way."""
+    text = "".join(_bare(c) for c in cues)
+    given, n = set(), 0
+    for c in cues:
+        n += len(_bare(c))
+        given.add(n)
+    size = len(text)
+    best: list[tuple[float, int]] = [(0.0, 0)] + [(float("inf"), 0)] * size
+    for j in range(1, size + 1):
+        for i in range(max(0, j - max_chars - 1), j):
+            k = j - i
+            cost = best[i][0] + (k - 7) ** 2 / 8 + (6 if k < 3 else 0) + (4 if k > max_chars else 0)
+            if j < size:
+                cost += 0 if j in given else 5
+                cost += 200 if splits_phrase(text[i:j], text[j:]) else 0
+            if cost < best[j][0]:
+                best[j] = (cost, i)
+    out, j = [], size
+    while j > 0:
+        i = best[j][1]
+        out.append(text[i:j])
+        j = i
+    out = out[::-1]
+    return out if len(bad_breaks(out)) < len(bad_breaks(cues)) else cues
 
 
 def mend(cues: list[str], max_chars: int) -> list[str]:
@@ -136,6 +181,18 @@ def mend(cues: list[str], max_chars: int) -> list[str]:
                 pieces[k], pieces[k + 1] = a[:-len(tail)], tail + b
             elif b[0] in CLOSED_STARTS and len(_bare(b)) >= 3 and len(_bare(a)) < max_chars + 1:
                 pieces[k], pieces[k + 1] = a + b[0], b[1:]
+    for _ in range(len(pieces)):  # what can't be moved: the pieces around it are broken again, the others stay
+        k = next((k for k in range(len(pieces) - 1) if splits_phrase(pieces[k], pieces[k + 1])), None)
+        if k is None:
+            break
+        for lo, hi in ((k, k + 2), (k, k + 3), (k - 1, k + 2), (k - 1, k + 3), (0, len(pieces))):
+            lo, hi = max(0, lo), min(len(pieces), hi)
+            tried = pieces[:lo] + break_again(pieces[lo:hi], max_chars) + pieces[hi:]
+            if len(bad_breaks(tried)) < len(bad_breaks(pieces)):
+                pieces = tried
+                break
+        else:
+            break
     return pieces
 
 
@@ -150,6 +207,7 @@ class Proofread(BaseModel):
 
     captions: dict[str, str]
     cues: dict[str, list[str]] = {}
+    halves: dict[str, str] = {}  # {spoken line: what it breaks off} for lines that start or end half-way (断句审核)
 
 
 def proofread(inp: CaptionInput, out: CaptionAnswer) -> Proofread:

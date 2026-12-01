@@ -31,6 +31,8 @@ class QuoteList(Contract):
     quotes: list[Quote] = Field(min_length=1)
     title: str = ""  # on screen over the opening (旁白打磨)
     title_style: str = ""
+    title_accent: str = ""  # the word of it to bring out
+    title_look: str = ""  # how it is drawn (finish.py)
     polished: bool = False  # 旁白打磨 went over these quotes
 
 
@@ -94,6 +96,7 @@ class Shot(Part):
     # how the line sounded when it was listened to as cut (clipflow/edges.py); "" = not listened to
     heard: Literal["", "ok", "fixed", "unsure", "bad", "failed"] = ""
     heard_note: str = ""
+    char_at: list[Ms] = []  # when each character of the line is said, in the source ([]: not known exactly)
     cues_by: Literal["", "model", "code"] = ""  # who broke the caption into phrases (code: only when the model failed)
     cue_at: list[Ms] = []  # when each of caption_cues starts, from the start of the speech (match_assets)
     text_effect: str = ""
@@ -127,7 +130,9 @@ class Plan(Contract):
     product: str
     target_ms: tuple[Ms, Ms]
     shots: list[Shot] = Field(min_length=1)
-    title: str = ""  # on screen over the opening
+    title: str = ""  # on screen over the opening; rows on separate lines
+    title_accent: str = ""
+    title_look: str = ""
     polished: bool = True  # slice mode: 旁白打磨 went over the lines
     findings: list[Finding] = []
     risks: list[str] = []

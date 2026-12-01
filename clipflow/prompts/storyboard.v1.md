@@ -1,7 +1,7 @@
 ---
 prompt_id: storyboard
 version: 1
-tier: creative
+tier: routine
 owner: AI 项目组
 eval_set: storyboard_150（V2.0 §8.2，待建）
 change: 初版。来自 V1.0 llm_storyboard 的画面匹配规则和 SOP 2.1/2.3。

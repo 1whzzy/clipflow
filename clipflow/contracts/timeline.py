@@ -35,6 +35,8 @@ class VideoItem(Part):
     focus: tuple[float, float] = (0.5, 0.5)  # what the zoom is centred on, as shares of the frame
     punch: bool = False  # a short settle at its start (a new section)
     smooth: Literal["none", "speed", "interpolate"] = "none"
+    speed: float = 1.0  # how much faster than it happened it is played
+    frame: tuple[float, float, float, float] | None = None  # (centre x, y, width, height): sharp in here, blurred around
 
 
 class AudioItem(Part):
@@ -67,6 +69,22 @@ class Overlay(Part):
     x: int
     y: int
     size: int
+    look: str = ""  # how a title is drawn
+    accent: str = ""  # the word of it to bring out
+
+
+class Cutout(Part):
+    """She herself, cut out of the replay, small beside the picture (workers/cutout.py)."""
+
+    asset_id: str
+    in_ms: Ms
+    plate_ms: Ms  # a moment of the same room without her, at least 5 s long
+    at_ms: Ms
+    end_ms: Ms
+    x: int  # the middle of it
+    bottom: int
+    height: int
+    speed: float = 1.0
 
 
 class EndCard(Part):
@@ -84,6 +102,8 @@ class Timeline(Contract):
     audio: list[AudioItem] = []
     captions: list[Caption] = []
     overlays: list[Overlay] = []
+    cutouts: list[Cutout] = []
+    tempo: float = 1.0  # her voice is played this much faster; every time here is already the finished one
     finished: bool = False  # the house style (clipflow/finish.py) has been applied
     end_card: EndCard | None = None
     fade_out_ms: Ms = 0  # picture and sound fade out over the end of the timeline

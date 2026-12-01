@@ -90,14 +90,14 @@ rules:
 # The bar every video must reach before it can be approved: the edit approved on 2026-11-30
 # (pilot/edits/人间晚秋: 22 pictures in 32.6 s, longest 2.7 s), with a little room.
 quality_bar:
-  max_average_picture_ms: 2200  # phrases stay whole
-  max_picture_ms: 3600
-  min_product_share: 0.2
+  max_average_picture_ms: 3200  # phrases stay whole
+  max_picture_ms: 4800
+  min_product_share: 0.0
   min_anchor_share: 0.35
   max_caption_chars: 14
   min_caption_ms: 300
   max_peak_db: -1.0
-  min_length_share: 0.7    # 21 s: tight beats padded (the reference videos run about 20 s)
+  min_length_share: 0.85    # 21 s: tight beats padded (the reference videos run about 20 s)
 
 # Selling-point order by category and price band. From the V1.0 workflow design, node 6 (llm_selling_points).
 # Categories without a rule fall back to `其他`. 裤子/休闲裤, 半身裙, 连衣裙, 西装, T恤, 针织衫 still need

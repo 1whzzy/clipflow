@@ -5,6 +5,7 @@ from ..contracts import RunRequest
 from ..graph.context import RunContext
 from ..graph.state import RunState
 from ._util import request
+from .slice import least_used_first, thin_last
 
 
 MAX_REPLAYS = 4
@@ -30,7 +31,11 @@ def intake(state: RunState, runtime: Runtime[RunContext]) -> dict:
         linked = ctx.library.replays_for(req.product.name)
         if not linked:
             raise IntakeError(f"slice mode: no replay given and none linked to {req.product.name!r} by ingestion")
-        req = req.model_copy(update={"source_videos": linked[:MAX_REPLAYS]})  # the first; the next ones if it falls short
+        linked = linked[:MAX_REPLAYS]  # the richest; then which of them first
+        if req.options.different:
+            linked = least_used_first(ctx, req.product.name, linked)
+        linked = thin_last(ctx, req.product.name, linked)
+        req = req.model_copy(update={"source_videos": linked})  # the first; the next ones if it falls short
     if req.mode == "material" and not (req.product_shots or ctx.library.find(req.product.name, req.product.colors,
                                                                               None, 1)):
         raise IntakeError(f"material mode: no product footage for {req.product.name!r}")

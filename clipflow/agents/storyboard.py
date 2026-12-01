@@ -56,7 +56,7 @@ class StoryboardAgent(Agent[StoryboardInput, StoryboardAnswer]):
     prompt_id = "storyboard"
     input_model = StoryboardInput
     output_model = StoryboardAnswer
-    tier = "creative"
+    tier = "routine"
     hidden_fields = {"run_id", "plan_version"}
 
     def cache_key(self, inp, models):

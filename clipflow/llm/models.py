@@ -5,7 +5,11 @@ changing .env, not code. SDK retries are off (`max_retries=0`): retries happen i
 where every attempt and its problems are recorded.
 """
 import json
+import statistics
+import threading
 import time
+from collections import defaultdict, deque
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -14,13 +18,15 @@ from pydantic import BaseModel
 
 from ..settings import Settings
 
-Tier = Literal["reasoning", "creative", "fast", "vision"]
+Tier = Literal["reasoning", "creative", "fast", "routine", "vision"]
 
-# From the V2.0 tech plan, table 7. `vision` uses LLM_VISION_MODEL (a model that accepts images).
+# From the V2.0 tech plan, table 7. `vision` uses LLM_VISION_MODEL (a model that accepts images); `routine`
+# (matching points, laying out shots: nothing a viewer hears or reads) LLM_ROUTINE_MODEL when one is set.
 TIERS: dict[Tier, dict] = {
     "reasoning": {"temperature": 0.2, "timeout": 120},
     "creative": {"temperature": 0.6, "timeout": 120},
     "fast": {"temperature": 0.1, "timeout": 60},
+    "routine": {"temperature": 0.2, "timeout": 120},
     "vision": {"temperature": 0.1, "timeout": 120},
 }
 
@@ -48,6 +54,71 @@ class ModelProvider(Protocol):
     def get(self, tier: Tier) -> StructuredModel: ...
 
 
+# The relay answers most calls in 10-25 s and now and then sits on one for 60-120 s, whatever was asked
+# (2026-12-01: one pick of a run took 101 s; a one-word question between 4 and 61 s). A call much slower than
+# its kind usually is gets a twin; whichever answers first is used. About one call in eight.
+TWIN_AFTER = 1.5  # times the usual time of this kind of call
+TWIN_MIN_S = {"vision": 25.0}
+TWIN_DEFAULT_S = 12.0  # never sooner than this
+TWIN_UNKNOWN_S = 22.0  # before five calls of a kind are known
+MAX_CALLS = 20  # at once, for every video being made in this process (the relay's rate limit)
+
+_took: dict[str, deque] = defaultdict(lambda: deque(maxlen=40))  # kind of call → seconds, newest last
+_slots = threading.BoundedSemaphore(MAX_CALLS)
+
+
+def twin_after(kind: str, tier: str) -> float:
+    known = _took[kind]
+    usual = statistics.median(known) * TWIN_AFTER if len(known) >= 5 else TWIN_UNKNOWN_S
+    return max(TWIN_MIN_S.get(tier, TWIN_DEFAULT_S), usual)
+
+
+def _start(work) -> Future:
+    """`work()` in a daemon thread: the loser of two is left to finish by itself and holds nothing up."""
+    fut: Future = Future()
+
+    def run():
+        try:
+            fut.set_result(work())
+        except BaseException as e:  # noqa: BLE001
+            fut.set_exception(e)
+
+    threading.Thread(target=run, name="model-call", daemon=True).start()
+    return fut
+
+
+def first_answer(work, kind: str, tier: str):
+    """`work()`, and a second one when the first is late. An error is final once nothing is left to wait for."""
+    t0 = time.monotonic()
+    with _slots:
+        running = {_start(work)}
+        late = twin_after(kind, tier)
+        twinned = False
+        while True:
+            done, running = wait(running, None if twinned else max(0.0, late - (time.monotonic() - t0)),
+                                 return_when=FIRST_COMPLETED)
+            error = None
+            for fut in done:
+                error = fut.exception()
+                if error is None:
+                    _took[kind].append(time.monotonic() - t0)
+                    return fut.result()
+                if out_of_quota(error):
+                    raise error
+            if error is not None and not running:
+                raise error
+            if not done and not twinned:
+                twinned = True
+                if _slots.acquire(blocking=False):  # only with room to spare: a slow relay isn't asked twice as much
+                    fut = _start(work)
+                    fut.add_done_callback(lambda _: _slots.release())
+                    running |= {fut}
+
+
+_clients: dict = {}
+_clients_lock = threading.Lock()
+
+
 @dataclass
 class ChatModel:
     """A LangChain ChatOpenAI pointed at the relay, forced to answer through one tool (= the schema)."""
@@ -56,19 +127,25 @@ class ChatModel:
     tier: Tier
     settings: Settings = field(repr=False)
 
-    def call(self, messages: list[BaseMessage], schema: type[BaseModel]) -> Reply:
+    def _client(self):
         from langchain_openai import ChatOpenAI  # imported here so tests and graph drawing need no endpoint
 
         cfg = TIERS[self.tier]
-        llm = ChatOpenAI(
-            model=self.name, base_url=f"{self.settings.llm_base_url}/v1", api_key=self.settings.llm_api_key,
-            temperature=cfg["temperature"], timeout=cfg["timeout"], max_retries=0,
-        )
+        key = (self.name, self.tier, self.settings.llm_base_url, self.settings.llm_api_key)
+        with _clients_lock:
+            if key not in _clients:
+                _clients[key] = ChatOpenAI(
+                    model=self.name, base_url=f"{self.settings.llm_base_url}/v1", api_key=self.settings.llm_api_key,
+                    temperature=cfg["temperature"], timeout=cfg["timeout"], max_retries=0,
+                )
+            return _clients[key]
+
+    def call(self, messages: list[BaseMessage], schema: type[BaseModel]) -> Reply:
         # Function calling works on every model the relay offers (probe_models.py); json_schema mode does not.
-        bound = llm.bind_tools([schema], tool_choice=schema.__name__)
+        bound = self._client().bind_tools([schema], tool_choice=schema.__name__)
         t0 = time.monotonic()
         try:
-            msg = bound.invoke(messages)
+            msg = first_answer(lambda: bound.invoke(messages), f"{self.name}:{schema.__name__}", self.tier)
         except Exception as e:  # noqa: BLE001
             if out_of_quota(e):
                 raise QuotaExhausted(self.name) from e
@@ -135,5 +212,6 @@ class RelayModels:
     def get(self, tier: Tier) -> StructuredModel:
         if not self.settings.llm_base_url or not self.settings.llm_api_key:
             raise RuntimeError("LLM_BASE_URL / LLM_API_KEY missing from .env")
-        name = self.settings.llm_vision_model if tier == "vision" else self.settings.llm_model
+        name = {"vision": self.settings.llm_vision_model,
+                "routine": self.settings.llm_routine_model}.get(tier) or self.settings.llm_model
         return ChatModel(name=name, tier=tier, settings=self.settings)

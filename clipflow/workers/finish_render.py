@@ -11,6 +11,7 @@ import subprocess
 import numpy as np
 
 from ..finish import said
+from .cutout import frame_effect
 
 SPEED_MAX = 1.38  # 22 fps played at 30
 VOICE_AF = ("highpass=f=85:p=2,highpass=f=85:p=2,afftdn=nr=9:nf=-38:tn=1,equalizer=f=250:t=q:w=1:g=-1.5,"
@@ -37,14 +38,27 @@ def fps_of(path, ffprobe: str) -> float:
         return 30.0
 
 
+# A frame is 6 MB and every step makes a new one. Windows hands such memory out page by page, one thread at a
+# time, so eight pictures rendered side by side mostly waited for it (2026-12-01: 22 s whatever the thread count).
+# So buffers are kept: a decoded frame is valid until KEEP more are read, a finished one until the next.
+KEEP = 4
+
+
 def decode(ffmpeg: str, path, t0: float, seconds: float, vf: str, w: int, h: int):
-    """Frames as (h, w, 3) BGR arrays."""
+    """Frames as (h, w, 3) BGR arrays, in KEEP buffers used in turn."""
     p = subprocess.Popen([ffmpeg, "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{seconds:.3f}", "-i", str(path), "-an",
                           "-vf", f"{vf}scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}",
                           "-f", "rawvideo", "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ring, k = [np.empty((h, w, 3), np.uint8) for _ in range(KEEP)], 0
     try:
-        while len(b := p.stdout.read(w * h * 3)) == w * h * 3:
-            yield np.frombuffer(b, np.uint8).reshape(h, w, 3)
+        while True:
+            im, k = ring[k % KEEP], k + 1
+            view, got = memoryview(im).cast("B"), 0
+            while got < len(view) and (n := p.stdout.readinto(view[got:])):
+                got += n
+            if got < len(view):
+                break
+            yield im
     finally:
         p.stdout.close()
         p.terminate()
@@ -63,7 +77,11 @@ class Between:
         self.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
         self.small = np.dstack(np.meshgrid(np.arange(self.size[0], dtype=np.float32),
                                            np.arange(self.size[1], dtype=np.float32)))
-        self.of = None  # the pair the flow was computed for
+        self.of = None  # the flow of the current pair; None: not computed yet
+        self.maps = [np.empty((h, w, 2), np.float32) for _ in range(2)]
+        self.out = [np.empty((h, w, 3), np.uint8) for _ in range(4)]
+        self.weight = np.empty((h, w), np.float32)
+        self.rest = np.empty((h, w), np.float32)
 
     def flows(self, a, b):
         cv2 = self.cv2
@@ -74,14 +92,20 @@ class Between:
         back = cv2.remap(ba, self.small + ab, None, cv2.INTER_LINEAR)
         bad = (np.linalg.norm(ab + back, axis=2) > 1.5).astype(np.float32)
         bad = cv2.GaussianBlur(cv2.dilate(bad, np.ones((5, 5), np.uint8)), (0, 0), 3)
-        return ab, ba, cv2.resize(bad, (self.w, self.h))
+        cv2.resize(bad, (self.w, self.h), dst=self.weight)
+        np.subtract(1, self.weight, out=self.rest)
+        return ab, ba
 
-    def warp(self, im, flow, t: float):
+    def warp(self, im, flow, t: float, n: int):
         """`im` moved by -t of `flow`; the map is enlarged, not computed, at full size."""
         cv2 = self.cv2
         k = self.w / self.size[0]
-        at = cv2.resize((self.small - t * flow + 0.5) * k - 0.5, (self.w, self.h), interpolation=cv2.INTER_LINEAR)
-        return cv2.remap(im, at, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        at = cv2.resize((self.small - t * flow + 0.5) * k - 0.5, (self.w, self.h), dst=self.maps[n],
+                        interpolation=cv2.INTER_LINEAR)
+        return cv2.remap(im, at, None, cv2.INTER_LINEAR, dst=self.out[n], borderMode=cv2.BORDER_REPLICATE)
+
+    def next_pair(self) -> None:
+        self.of = None
 
     def __call__(self, a, b, t: float):
         if t <= 0.03 or a is b:
@@ -89,19 +113,26 @@ class Between:
         if t >= 0.97:
             return b
         cv2 = self.cv2
-        if self.of is None or self.of[0] is not a or self.of[1] is not b:
-            self.of = (a, b, self.flows(a, b))
+        if self.of is None:
+            self.of = self.flows(a, b) or ()
         near = a if t < 0.5 else b
-        if self.of[2] is None:
+        if not self.of:
             return near
-        ab, ba, bad = self.of[2]
-        mid = cv2.addWeighted(self.warp(a, ab, t), 1 - t, self.warp(b, ba, 1 - t), t, 0)
-        return cv2.blendLinear(mid, near, 1 - bad, bad)
+        ab, ba = self.of
+        mid = cv2.addWeighted(self.warp(a, ab, t, 0), 1 - t, self.warp(b, ba, 1 - t, 1), t, 0, dst=self.out[2])
+        return cv2.blendLinear(mid, near, self.rest, self.weight, dst=self.out[3])
 
 
 def frames(item, path, ffmpeg: str, ffprobe: str, n: int, w: int, h: int, fps: int):
     """`n` frames of the item at `fps`; the last one held if the footage runs out."""
     t0 = item.in_ms / 1000
+    if item.speed != 1:
+        it, last = decode(ffmpeg, path, t0, n / fps * item.speed + 0.3, f"setpts=PTS/{item.speed:.4f},fps={fps},", w, h), None
+        for _ in range(n):
+            last = next(it, last)
+            yield last
+        it.close()
+        return
     rate = fps_of(path, ffprobe) if item.smooth != "none" else 60.0
     if item.smooth == "none" or rate >= fps - 1:
         it = decode(ffmpeg, path, t0, n / fps + 0.2, f"fps={fps},", w, h)
@@ -116,6 +147,7 @@ def frames(item, path, ffmpeg: str, ffprobe: str, n: int, w: int, h: int, fps: i
             pos = i / fps * rate
             while k < int(pos):
                 a, b, k = b, next(it, b), k + 1
+                between.next_pair()
             yield between(a, b, pos - k) if a is not None else None
         it.close()
         return
@@ -136,7 +168,7 @@ def level(sample) -> np.ndarray:
     return np.clip(255 * (np.arange(256) / 255.0) ** gamma, 0, 255).astype(np.uint8)
 
 
-def zoom(im, z: float, cx: float, cy: float):
+def zoom(im, z: float, cx: float, cy: float, out=None):
     import cv2
 
     h, w = im.shape[:2]
@@ -144,7 +176,7 @@ def zoom(im, z: float, cx: float, cy: float):
         return im
     x = min(max(cx * w - w / z / 2, 0), w - w / z)
     y = min(max(cy * h - h / z / 2, 0), h - h / z)
-    return cv2.warpAffine(im, np.float32([[z, 0, -x * z], [0, z, -y * z]]), (w, h), flags=cv2.INTER_CUBIC,
+    return cv2.warpAffine(im, np.float32([[z, 0, -x * z], [0, z, -y * z]]), (w, h), dst=out, flags=cv2.INTER_CUBIC,
                           borderMode=cv2.BORDER_REPLICATE)
 
 
@@ -152,18 +184,21 @@ def finished_frames(item, path, ffmpeg, ffprobe, n, w, h, fps):
     import cv2
 
     table = None
+    lut, blur, sharp, zoomed = (np.empty((h, w, 3), np.uint8) for _ in range(4))
     for k, im in enumerate(frames(item, path, ffmpeg, ffprobe, n, w, h, fps)):
         if im is None:
             raise RuntimeError(f"no frames in {path} at {item.in_ms} ms")
         if item.live:
             table = level(im) if table is None else table
-            im = cv2.LUT(im, table)
-        im = cv2.addWeighted(im, 1.38, cv2.GaussianBlur(im, (0, 0), 1.6 if item.live else 1.2), -0.38, 0)
+            im = cv2.LUT(im, table, dst=lut)
+        cv2.GaussianBlur(im, (0, 0), 1.6 if item.live else 1.2, dst=blur)
+        im = cv2.addWeighted(im, 1.18, blur, -0.18, 0, dst=sharp)
         z0, z1 = item.zoom
         z = z0 + (z1 - z0) * ease(k / max(1, n - 1))
         if item.punch and k / fps < 0.16:
             z *= 1 + 0.10 * (1 - ease(k / fps / 0.16))
-        yield zoom(im, z, *item.focus)
+        im = zoom(im, z, *item.focus, out=zoomed)
+        yield frame_effect(im, item.frame, k / fps) if item.frame else im
 
 
 # ---- voice ----------------------------------------------------------------------------------------
@@ -223,7 +258,33 @@ def voice_track(audio: list, total_ms: int, ffmpeg: str, path_of, vad) -> np.nda
         x = x[max(0, -int((r["at"] - lead) * SR / 1000)):]
         j = min(len(out), i + len(x))
         out[i:j] += x[:j - i]
-    return out[:int(total_ms * SR / 1000)]
+    out = out[:int(total_ms * SR / 1000)]
+    return quiet_between(out, vad)
+
+
+def at_tempo(x: np.ndarray, s: float, ffmpeg: str, total_ms: int) -> np.ndarray:
+    """The voice `s` times faster at the same pitch."""
+    if s != 1:
+        raw = subprocess.run([ffmpeg, "-v", "error", "-f", "f32le", "-ar", str(SR), "-ac", "1", "-i", "-", "-af",
+                              f"rubberband=tempo={s}:pitchq=quality:channels=together", "-f", "f32le", "-"],
+                             input=x.astype(np.float32).tobytes(), capture_output=True, check=True).stdout
+        x = np.frombuffer(raw, np.float32)
+    n = int(total_ms * SR / 1000)
+    return np.pad(x, (0, max(0, n - len(x))))[:n].astype(np.float32)
+
+
+BETWEEN = 0.35  # what is left of the room between words (-9 dB): her softest endings pass for room (the 巾 of 小围巾)
+
+
+def quiet_between(x: np.ndarray, vad) -> np.ndarray:
+    """The room's music turned down between words, as in the published videos: it starts and stops at every join and
+    gives each one away. Her words themselves are not touched."""
+    from ..audio_cut import gate
+
+    v = vad(np.interp(np.arange(0, len(x), SR / 16000), np.arange(len(x)), x).astype(np.float32))
+    if v is None or not len(v):
+        return x
+    return x * (BETWEEN + (1 - BETWEEN) * gate(v, len(x), SR))
 
 
 # ---- text -----------------------------------------------------------------------------------------
@@ -240,6 +301,12 @@ def _safe(text: str) -> str:
     return text.replace("\\", "").replace("{", "").replace("}", "").replace("\n", " ")
 
 
+TITLE_LOOK = {  # no boxes; each with its own weight and way in
+    "slant": r"\i1\bord3\shad2\fad(0,180)\fscx104\fscy104\t(0,260,\fscx100\fscy100)",
+    "bold": r"\b1\bord5\shad0\fad(60,180)\fscx118\fscy118\t(0,160,\fscx100\fscy100)",
+    "stack": r"\b1\bord4\shad1\fad(120,180)",
+    "wide": r"\b1\bord2\shad2\fsp10\fad(220,220)",
+}
 LOOK = {"title": r"\i1\bord3\shad2\fad(0,180)\fscx104\fscy104\t(0,260,\fscx100\fscy100)",
         "subtitle": r"\i1\bord2\shad2\fad(0,180)", "note": r"\bord2\shad1\fad(80,80)",
         "number": r"\bord3\shad2\fscx60\fscy60\t(0,120,\fscx108\fscy108)\t(120,200,\fscx100\fscy100)\fad(60,80)"}
@@ -260,6 +327,19 @@ def ass(timeline, font: str = "Microsoft YaHei") -> str:
         put(2, c.start_ms, c.end_ms, rf"{pos}\bord7\blur9\shad0\1a&HFF&\3c&H000000&\3a&H70&", text)
         put(3, c.start_ms, c.end_ms, rf"{pos}\bord3\blur0.8\shad0\1c&HFFFFFF&\3c{EDGE}", text)
     for o in timeline.overlays:
+        if o.kind == "title":
+            text = o.text
+            if o.accent and o.accent in text:
+                a, b = text.split(o.accent, 1)
+                mark = "\\1c&HA6E4FF&" + ("\\fscx112\\fscy112" if o.look == "bold" else "")
+                text = f"{_safe(a)}{{{mark}}}{_safe(o.accent)}{{\\1c&HFFFFFF&\\fscx100\\fscy100}}{_safe(b)}"
+            else:
+                text = _safe(text)
+            look = TITLE_LOOK.get(o.look, TITLE_LOOK["slant"])
+            base = rf"\an5\pos({o.x},{o.y})\fs{o.size}"
+            lines.append(f"Dialogue: 5,{_ts(o.start_ms)},{_ts(o.end_ms)},D,,0,0,0,,{{{base}\\bord8\\blur10\\1a&HFF&\\3c&H000000&\\3a&H60&\\fad(0,180)}}{_safe(o.text)}")
+            lines.append(f"Dialogue: 6,{_ts(o.start_ms)},{_ts(o.end_ms)},D,,0,0,0,,{{{base}\\1c&HFFFFFF&\\3c&H2E3A33&{look}}}{text}")
+            continue
         put(6, o.start_ms, o.end_ms, rf"\an5\pos({o.x},{o.y})\fs{o.size}\1c&HFFFFFF&\3c&H3A4A42&{LOOK[o.kind]}", o.text)
     if card := timeline.end_card:
         y = 700

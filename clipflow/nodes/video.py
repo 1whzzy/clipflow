@@ -6,7 +6,7 @@ from ..contracts import (
     AudioItem, Caption, Decision, Delivery, EndCard, Plan, Product, QCCheck, QCReport, RenderResult, RunRequest,
     Timeline, Transcript, VideoItem,
 )
-from ..finish import bar_problems, cue_times, cues_from_words, finish, said
+from ..finish import bar_problems, cue_times, cues_from_words, faster, finish, said
 from ..graph.context import RunContext
 from ..graph.state import RunState
 from ._human import ask, blocking_issues, waivable_findings
@@ -155,9 +155,64 @@ def build_timeline(state: RunState, runtime: Runtime[RunContext]) -> dict:
     if ctx.rules.finish:  # the house style: the same for every product
         position = finished_caption_position(req.product.category)
         tl = tl.model_copy(update={"captions": [c.model_copy(update={"position": position}) for c in tl.captions]})
-        tl = finish(tl, req.product, getattr(ctx.asr, "inner_pauses", None), getattr(ctx.frames, "face", None),
-                    title=plan.title)
+        tl = finish(tl, req.product, _pauses(ctx), getattr(ctx.frames, "face", None),
+                    title=plan.title, accent=plan.title_accent, look=plan.title_look,
+                    chars=_characters(plan))
+        if plan.mode == "slice":
+            tl = faster(tl, ctx.limits.tempo)
     return {"timeline": ctx.store.put("timeline", tl)}
+
+
+def _characters(plan: Plan) -> dict:
+    """{(asset, start, end) of a line: [(when a character is said, whether a phrase starts with it)]}, for the lines
+    whose characters' times are known from listening."""
+    out = {}
+    for s in plan.shots:
+        if s.speech is None or not s.char_at or len(s.char_at) != sum(len(said(c)) for c in s.caption_cues):
+            continue
+        first, n = set(), 0
+        for c in s.caption_cues:
+            first.add(n)
+            n += len(said(c))
+        out[s.speech.asset_id, s.speech.in_ms, s.speech.out_ms] = [(at, k in first) for k, at in enumerate(s.char_at)]
+    return out
+
+
+def spoken_lines(timeline: Timeline) -> list[tuple[int, int, str]]:
+    """(start, end, words on screen) of each line of the finished video."""
+    starts = sorted(a.at_ms for a in timeline.audio if a.kind == "live" and a.fade_in)
+    end = max((a.at_ms + (a.out_ms - a.in_ms) / timeline.tempo for a in timeline.audio if a.kind == "live"), default=0)
+    out = []
+    for a, b in zip(starts, [*starts[1:], end]):  # noqa: B905
+        text = "".join(c.text for c in timeline.captions if a - 60 <= c.start_ms < b - 60)
+        if text and b - a > 300:
+            out.append((a, int(b), text))
+    return out
+
+
+def _pauses(ctx: RunContext):
+    """Her pauses inside a line: real silences in the sound (clipflow/edges.py), else the voice model's gaps."""
+    stops = getattr(ctx.asr, "stops", None)
+    if stops is None:
+        return getattr(ctx.asr, "inner_pauses", None)
+
+    def pauses(asset: str, start: int, end: int) -> list[tuple[int, int]]:
+        return [(a, b) for a, b in stops(asset, [(max(0, start - 400), end + 400)]) if a > start and b < end]
+
+    return pauses
+
+
+def _without_lines(ctx: RunContext, req: RunRequest, plan: Plan, lines: list, wrong: list[int]) -> Plan | None:
+    """The plan without these lines (by number); None when one of them is the opening or the ending, or too little
+    would be left."""
+    from .plan import ROOM_MS, enough_ms
+
+    if len(lines) != len(plan.shots) or any(k in (0, len(lines) - 1) for k in wrong):
+        return None
+    kept = [s for k, s in enumerate(plan.shots) if k not in wrong]
+    if sum(s.duration_ms for s in kept) < enough_ms(ctx, req) - ROOM_MS:
+        return None
+    return plan.model_copy(update={"shots": kept})
 
 
 def finished_caption_position(category: str) -> str:
@@ -212,10 +267,33 @@ def qc(state: RunState, runtime: Runtime[RunContext]) -> dict:
         if plan.mode == "slice" and not plan.polished:
             checks.append(QCCheck(id="qc.narration", severity="fail", fix_by="human",
                                   detail="旁白没有经过打磨，或回放里看不到这件商品：换回放或重跑一次"))
-        checks += [QCCheck(id="qc.edges", severity="warn" if s.heard == "unsure" else "fail", fix_by="human",
+        checks += [QCCheck(id="qc.edges", severity="fail", fix_by="human",
                            detail=f"镜头 {s.seq}：{s.heard_note}" if s.heard != "failed"
                            else f"镜头 {s.seq} 没能试听核对（{s.heard_note}）：重跑一次")
                    for s in plan.shots if s.heard in ("bad", "failed", "unsure")]
+        dropped: dict = {}
+        first, clear = timeline.video[0], getattr(ctx.frames, "clear", None)
+        if plan.mode == "slice" and first.live and clear and not clear(first.asset_id, first.in_ms):
+            checks.append(QCCheck(id="qc.opening_picture", severity="fail", at_ms=0, fix_by="human",
+                                  detail="开场画面是糊的（晃动或压缩马赛克）：换一句开场"))
+        listen = getattr(ctx.asr, "check_final", None)
+        if plan.mode == "slice" and listen:  # the finished sound, not the plan of it: nothing lost, nothing extra
+            lines = spoken_lines(timeline)
+            try:
+                found = listen(result.path, lines)
+                wrong = [k for k, r in enumerate(found) if r["status"] != "ok"]
+                # a middle line that came out wrong: the video without it, when that is long enough
+                better = _without_lines(ctx, req, plan, lines, wrong) if wrong else None
+                if better is not None and state.get("qc_round", 0) < ctx.limits.qc_rounds:
+                    dropped = {"plan": ctx.store.put("plan", better), "flags": [f"line_dropped_after_listening:{k + 1}" for k in wrong]}
+                checks += [QCCheck(id="qc.heard", severity="fail", at_ms=lines[k][0], fix_by="system" if dropped else "human",
+                                   detail=f"{lines[k][0] / 1000:.1f} 秒「{lines[k][2][:10]}…」：{found[k]['note'] or '听到的和字幕对不上'}")
+                           for k in wrong]
+            except Exception as e:  # noqa: BLE001
+                checks.append(QCCheck(id="qc.heard", severity="fail", fix_by="human",
+                                      detail=f"成片没能试听（{type(e).__name__}）：重跑一次"))
+        checks += [QCCheck(id="qc.narration", severity="fail", fix_by="human", detail=f.partition(":")[2])
+                   for f in dict.fromkeys(state.get("flags", [])) if f.startswith(("narration:", "narration_unreviewed:"))]
         checks += [QCCheck(id="qc.caption_breaks", severity="fail", fix_by="human",
                            detail=f"镜头 {s.seq} 的字幕没有按意思分段（字幕校对不可用）：重跑一次")
                    for s in plan.shots if s.cues_by == "code" and len(s.caption_cues) > 1]
@@ -233,7 +311,7 @@ def qc(state: RunState, runtime: Runtime[RunContext]) -> dict:
                               detail=f"{m.duration_ms / 1000:.1f} s"))
     report = QCReport(run_id=req.run_id, timeline_version=timeline.version, measured=m, checks=checks,
                       passed=not any(x.severity == "fail" for x in checks))
-    out = {"qc": ctx.store.put("qc", report)}
+    out = {"qc": ctx.store.put("qc", report), **(dropped if timeline.finished else {})}
     if not report.passed:
         out["qc_round"] = state.get("qc_round", 0) + 1
         system_left = out["qc_round"] <= ctx.limits.qc_rounds
