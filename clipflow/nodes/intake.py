@@ -7,6 +7,9 @@ from ..graph.state import RunState
 from ._util import request
 
 
+MAX_REPLAYS = 4
+
+
 class IntakeError(ValueError):
     """The job can't start: bad input, unknown product, or no footage. Returned to the caller (40001)."""
 
@@ -27,7 +30,7 @@ def intake(state: RunState, runtime: Runtime[RunContext]) -> dict:
         linked = ctx.library.replays_for(req.product.name)
         if not linked:
             raise IntakeError(f"slice mode: no replay given and none linked to {req.product.name!r} by ingestion")
-        req = req.model_copy(update={"source_videos": linked[:1]})
+        req = req.model_copy(update={"source_videos": linked[:MAX_REPLAYS]})  # the first; the next ones if it falls short
     if req.mode == "material" and not (req.product_shots or ctx.library.find(req.product.name, req.product.colors,
                                                                               None, 1)):
         raise IntakeError(f"material mode: no product footage for {req.product.name!r}")

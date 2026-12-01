@@ -13,7 +13,12 @@ class Canvas(Part):
     width: int = 1080
     height: int = 1920
     fps: int = 30
-    lufs: float = -14.0
+    # -12: the shop's own finished videos measured -12.4 / -11.9 LUFS; ours at -14 sounded quieter
+    lufs: float = -12.0
+    # silence between words (clipflow/audio_cut.py gate). Off: the reference videos are NOT silent between
+    # words (the 2026-11-30 measurement that said so had counted their end cards), and hard holes in the
+    # room sound stand out more than a soft join
+    voice_gate: bool = False
 
 
 class VideoItem(Part):
@@ -23,6 +28,13 @@ class VideoItem(Part):
     out_ms: Ms
     at_ms: Ms  # position on the timeline
     fit: Literal["cover", "contain"] = "cover"
+    room_ms: Ms = 0  # usable footage after out_ms (a replay picture played slightly faster needs it)
+    # the finish (clipflow/finish.py); the defaults are the plain picture
+    live: bool = False  # from the replay
+    zoom: tuple[float, float] = (1.0, 1.0)  # at its start and end
+    focus: tuple[float, float] = (0.5, 0.5)  # what the zoom is centred on, as shares of the frame
+    punch: bool = False  # a short settle at its start (a new section)
+    smooth: Literal["none", "speed", "interpolate"] = "none"
 
 
 class AudioItem(Part):
@@ -32,6 +44,10 @@ class AudioItem(Part):
     out_ms: Ms
     at_ms: Ms
     gain_db: float = 0.0
+    # a short fade where the words start and stop; off where one shot's words continue into its next
+    # picture (a cutaway), or the sound would dip mid-sentence
+    fade_in: bool = True
+    fade_out: bool = True
 
 
 class Caption(Part):
@@ -39,6 +55,18 @@ class Caption(Part):
     end_ms: Ms
     text: str
     position: Literal["bottom", "top"] = "bottom"  # top while the product fills the lower half
+
+
+class Overlay(Part):
+    """Text over the picture besides the captions: the opening title, the fabric's percentages."""
+
+    kind: Literal["title", "subtitle", "number", "label", "note"]
+    text: str
+    start_ms: Ms
+    end_ms: Ms
+    x: int
+    y: int
+    size: int
 
 
 class EndCard(Part):
@@ -55,7 +83,10 @@ class Timeline(Contract):
     video: list[VideoItem] = Field(min_length=1)
     audio: list[AudioItem] = []
     captions: list[Caption] = []
+    overlays: list[Overlay] = []
+    finished: bool = False  # the house style (clipflow/finish.py) has been applied
     end_card: EndCard | None = None
+    fade_out_ms: Ms = 0  # picture and sound fade out over the end of the timeline
 
     @property
     def duration_ms(self) -> int:
@@ -86,6 +117,7 @@ class Measured(Part):
     height: int
     lufs: float | None = None
     peak_db: float | None = None
+    frozen_ms: list[Ms] = []  # where the picture stands still or is black for half a second or more
 
 
 class QCCheck(Part):

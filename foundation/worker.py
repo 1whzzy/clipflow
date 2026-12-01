@@ -10,7 +10,8 @@ The same thread enforces the timeout and notices a cancel; the workflow learns a
 next `ctx.check()` / `ctx.step()`.
 
 Every loop also reconciles: running tasks whose lease expired (their worker died) are marked
-`failed / worker_lost`. Nothing is retried automatically in phases 1–2 (design §2).
+`failed / worker_lost`. A workflow that can safely carry on (`retry_lost = 1`: it resumes from its own
+save point) is put back in the queue once; others wait for a person (design §2).
 """
 import argparse
 import contextlib
@@ -26,7 +27,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 from .artifacts import LocalStorage
-from .contracts import BadOutput, Finished, Stop, TaskView, Waiting
+from .contracts import BadOutput, Deferred, Finished, Stop, TaskView, Waiting
 from .ops import PRESENCE_S, Ops
 from .registry import Registry, UnknownWorkflow, VersionMismatch
 from .tasks import TaskRepository
@@ -144,11 +145,33 @@ class Worker:
         log.info("worker %s serving %s", self.name, self.types)
         presence = threading.Thread(target=self._presence, args=(stop,), name="presence", daemon=True)
         presence.start()
+        threading.Thread(target=self._warm, name="warm-up", daemon=True).start()
         try:
             self._loop(stop, listener)
         finally:
             stop.set()
             presence.join(timeout=5)
+
+    def _max_attempts(self, workflow_type: str) -> int:
+        """Attempts a task of this type may have when its worker is lost: 1 + the workflow's
+        `retry_lost` (0 unless it declares that carrying on is safe, e.g. from a checkpoint)."""
+        try:
+            return 1 + int(getattr(self.registry.load(workflow_type), "retry_lost", 0))
+        except Exception:  # noqa: BLE001  unknown here: never retried
+            return 1
+
+    def _warm(self) -> None:
+        """Let each workflow load its models before the first task (a workflow's optional `warm()`).
+        Tasks are claimed meanwhile; one that needs a model still loading simply waits for it."""
+        for t in self.types:
+            try:
+                warm = getattr(self.registry.load(t), "warm", None)
+                if warm:
+                    t0 = time.monotonic()
+                    warm()
+                    log.info("%s warmed up in %.0f s", t, time.monotonic() - t0)
+            except Exception:  # noqa: BLE001  never stops the worker; the task loads what it needs itself
+                log.exception("warm-up of %s failed", t)
 
     def _loop(self, stop: threading.Event, listener) -> None:
         failures = 0
@@ -158,6 +181,8 @@ class Worker:
                     self._last_reconcile = time.monotonic()
                     for task_id, status in self.repo.reconcile():
                         log.warning("task %s: lease expired → %s", task_id, status)
+                        if status == "failed" and self.repo.retry_lost(task_id, self._max_attempts):
+                            log.warning("task %s: retried automatically (its workflow can carry on)", task_id)
                 if self.run_once():
                     failures = 0
                     continue
@@ -217,6 +242,9 @@ class Worker:
                 self.repo.cancelled(task.id, owner)
             # timeout: already recorded by the heartbeat; lease_lost: no longer ours to write
             log.info("task %s stopped: %s", task.id, s.reason)
+        except Deferred as d:  # can't go on now (e.g. the model relay is out of credit): later, not failed
+            self.repo.defer(task.id, owner, d.seconds, d.reason)
+            log.warning("task %s deferred %.0f s: %s", task.id, d.seconds, d.reason)
         except BadOutput as e:
             self.repo.fail(task.id, owner, "bad_output", str(e))
         except Exception as e:  # noqa: BLE001  any step error fails the task, with the cause recorded

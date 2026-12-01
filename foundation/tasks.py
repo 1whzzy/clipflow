@@ -239,6 +239,22 @@ class TaskRepository:
             self.dispatcher.notify(conn, task_id, row["workflow_type"])
             return row
 
+    def retry_lost(self, task_id: str, max_attempts_for) -> bool:
+        """Put a task lost with its worker back in the queue, once its workflow says that is safe
+        (`max_attempts_for(workflow_type)` > the attempts it has had). Returns True when requeued."""
+        with self.pool.connection() as conn:
+            row = conn.execute("SELECT workflow_type, attempt, status, error_kind FROM tasks WHERE id = %s",
+                               (task_id,)).fetchone()
+        if not row or row["status"] != "failed" or row["error_kind"] != "worker_lost":
+            return False
+        if row["attempt"] >= max_attempts_for(row["workflow_type"]):
+            return False
+        try:
+            self.retry(task_id, by="auto: worker lost")
+        except Conflict:  # someone retried or cancelled it meanwhile
+            return False
+        return True
+
     def reconcile(self) -> list[tuple[str, str]]:
         """Running tasks whose lease expired: the worker is gone or stuck. They are not retried
         automatically: the outside effects of the lost attempt are unknown (design §2). A task whose
@@ -370,6 +386,19 @@ class TaskRepository:
                               {"k": kind, "e": error[:4000]})
             if row:
                 _event(conn, task_id, "failed", {"kind": kind, "error": error[:500]})
+            return row is not None
+
+    def defer(self, task_id: str, owner: str, seconds: float, reason: str) -> bool:
+        """Back to the queue, to be claimed again after `seconds`, continuing from its save point. The
+        attempt is given back (a deferral isn't a try); the reason shows as the current step."""
+        with self.pool.connection() as conn:
+            row = self._owned(conn, task_id, owner,
+                              f"status = 'pending', attempt = greatest(attempt - 1, 0), command = %(c)s, "
+                              f"not_before = now() + make_interval(secs => %(s)s), current_step = %(r)s, {_UNOWN}",
+                              {"c": Jsonb(Command(kind="continue").model_dump()), "s": float(seconds),
+                               "r": f"等待：{reason}"[:200]})
+            if row:
+                _event(conn, task_id, "deferred", {"seconds": seconds, "reason": reason[:300]})
             return row is not None
 
     def cancelled(self, task_id: str, owner: str) -> bool:

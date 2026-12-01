@@ -20,7 +20,9 @@ Standalone use (tags a product-shot folder and prints a summary):
 """
 import argparse
 import hashlib
+import os
 import subprocess
+import threading
 from pathlib import Path
 
 import common
@@ -116,12 +118,26 @@ def summary(tags):
 # ---------- frames ----------
 
 def extract_frame(video, t, out):
+    """The frame at `t` as a JPEG, cached at `out`. Written under a temporary name and renamed: two
+    processes extracting the same frame at once (a clip run and filing) made ffmpeg fail on the shared
+    file and took the whole filing task down with it (2026-11-28). Tried twice before giving up."""
     if out.exists():
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([common.ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y",
-                    "-ss", f"{t:.2f}", "-i", str(video), "-frames:v", "1",
-                    "-vf", f"scale=-2:{FRAME_HEIGHT}", "-q:v", "5", str(out)], check=True)
+    tmp = out.with_name(f".{out.stem}.{os.getpid()}-{threading.get_ident()}.jpg")
+    for attempt in range(2):
+        try:
+            subprocess.run([common.ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y",
+                            "-ss", f"{t:.2f}", "-i", str(video), "-frames:v", "1",
+                            "-vf", f"scale=-2:{FRAME_HEIGHT}", "-q:v", "5", str(tmp)], check=True)
+            os.replace(tmp, out)
+            return out
+        except (subprocess.CalledProcessError, OSError):
+            tmp.unlink(missing_ok=True)
+            if out.exists():  # another process finished it meanwhile
+                return out
+            if attempt:
+                raise
     return out
 
 

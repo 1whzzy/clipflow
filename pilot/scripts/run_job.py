@@ -20,8 +20,8 @@ Everything the agent decided is saved in <output>/run.json; --rerender renders a
 with no model calls.
 """
 import argparse
+import os
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -93,12 +93,14 @@ def ensure_transcript(video, start=None, end=None):
     path = common.ROOT / "pilot" / "work" / video.stem / "transcript.json"
     if not path.exists():
         print(f"  transcribing {video.name} ...")
-        cmd = [sys.executable, str(Path(__file__).with_name("transcribe.py")), str(video)]
+        cmd = [sys.executable, str(Path(__file__).with_name("transcribe.py")), str(video),
+               "--batch", os.environ.get("WHISPER_BATCH", "16"),  # the full pass: batched (transcribe.py)
+               "--parent-pid", str(os.getpid())]
         if start is not None:
             cmd += ["--start", str(max(0, start - 60))]
         if end is not None:
             cmd += ["--end", str(end + 60)]
-        subprocess.run(cmd, check=True)
+        common.run_watched(cmd)
     return common.load_json(path)["segments"]
 
 
@@ -171,6 +173,13 @@ def ensure_words(video, ranges, offline=False):
     path = common.ROOT / "pilot" / "work" / video.stem / "words.json"
     data = common.load_json(path) if path.exists() else {"windows": [], "segments": []}
     have = data.get("windows", [])
+    # a window with far fewer words than anybody speaks is transcribed once more (transcribe.py: thin)
+    checked = [tuple(w) for w in data.get("checked", [])]
+    for a, b in [tuple(w) for w in have]:
+        chars = sum(len(r["text"]) for r in data["segments"] if a <= r["start"] < b)
+        if b - a > 8 and chars < 1.2 * (b - a) and (a, b) not in checked and not offline:
+            have = [w for w in have if tuple(w) != (a, b)]
+            checked.append((a, b))
     missing = [(a, b) for a, b in ranges if not any(x <= a and b <= y for x, y in have)]
     if missing and offline:
         sys.exit(f"{path} is missing windows {missing}; run without --rerender first.")
@@ -178,13 +187,13 @@ def ensure_words(video, ranges, offline=False):
         print(f"  {video.name}: word timestamps for {len(missing)} window(s), "
               f"{sum(b - a for a, b in missing):.0f}s of audio")
         spec = ",".join(f"{a:.1f}-{b:.1f}" for a, b in missing)
-        subprocess.run([sys.executable, str(Path(__file__).with_name("transcribe.py")), str(video),
-                        "--windows", spec, "--words", "--name", "words_new"], check=True)
+        common.run_watched([sys.executable, str(Path(__file__).with_name("transcribe.py")), str(video),
+                            "--windows", spec, "--words", "--name", "words_new", "--parent-pid", str(os.getpid())])
         new_path = path.with_name("words_new.json")
         new = common.load_json(new_path)
         keep = [r for r in data["segments"] if not any(a <= r["start"] < b for a, b in missing)]
         # windows read from JSON are lists, new ones are tuples: make them one type before sorting
-        data = {"source": str(video), "windows": merge_ranges([tuple(w) for w in have] + missing, gap=0),
+        data = {"source": str(video), "checked": checked, "windows": merge_ranges([tuple(w) for w in have] + missing, gap=0),
                 "segments": sorted(keep + new["segments"], key=lambda r: r["start"])}
         common.save_json(path, data)
         new_path.unlink()

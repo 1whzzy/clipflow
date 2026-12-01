@@ -6,5 +6,5 @@ nothing in this package may import `clipflow` or `workflows` (tests/test_foundat
 
     python -m foundation.db migrate                  # create or check the tables
     python -m foundation.worker --types echo         # a worker process
-    python -m foundation.api                         # http://127.0.0.1:8100/docs
+    python -m foundation.api                         # http://127.0.0.1:1118/docs
 """

@@ -79,6 +79,8 @@ class Agent(Generic[InT, OutT]):
     # Long lists (a transcript, frame tags) go as compact text lines instead of JSON: about half
     # the tokens, and easier for the model to read. field name → one-line formatter.
     text_fields: ClassVar[dict[str, Callable[[BaseModel], str]]] = {}
+    # input fields code uses but the model doesn't see (they would only cost tokens and time)
+    hidden_fields: ClassVar[set[str]] = set()
 
     def check(self, inp: InT, out: OutT) -> list[str]:
         """Integrity: what makes the output wrong (invented quotes, unknown ids). Never accepted."""
@@ -88,6 +90,15 @@ class Agent(Generic[InT, OutT]):
         """Quality: rules worth a retry, which an editor may still accept. Only called when `check`
         passes. After the last attempt, the best output is returned with these as warnings."""
         return []
+
+    def worth_a_retry(self, warnings: list[str]) -> list[str]:
+        """The quality problems that justify asking again (20-45 s each). By default all of them."""
+        return warnings
+
+    def score(self, inp: InT, out: OutT, warnings: list[str]) -> tuple:
+        """How far a usable answer is from passing; lower is better. Picks the best attempt and decides
+        whether a retry made progress. By default the number of quality problems."""
+        return (len(warnings),)
 
     def repair(self, inp: InT, out: OutT) -> OutT:
         """Deterministic fixes applied before checking (e.g. renumber priorities)."""
@@ -99,20 +110,24 @@ class Agent(Generic[InT, OutT]):
         return load_prompt(self.prompt_id)
 
     def messages(self, inp: InT) -> list[BaseMessage]:
-        payload = inp.model_dump_json(indent=1, exclude_none=True, exclude=set(self.text_fields))
+        payload = inp.model_dump_json(indent=1, exclude_none=True, exclude=set(self.text_fields) | self.hidden_fields)
         blocks = [f"{DATA_NOTICE}\n```json\n{payload}\n```"]
         for name, fmt in self.text_fields.items():
             items = getattr(inp, name)
-            body = "\n".join(fmt(x) for x in items)
+            body = "\n".join(self.format_line(name, fmt, x, inp) for x in items)
             blocks.append(f"{name}（共 {len(items)} 条，每行一条）：\n```{name}\n{body}\n```")
         return [SystemMessage(self.prompt.body), HumanMessage("\n\n".join(blocks))]
+
+    def format_line(self, name: str, fmt, item, inp: InT) -> str:
+        """One line of a text field; an agent may add what it knows from the rest of the input."""
+        return fmt(item)
 
     def run(self, inp: InT, models: ModelProvider) -> AgentResult[OutT]:
         model = models.get(self.tier)
         msgs = self.messages(inp)
         attempts: list[Attempt] = []
         last: dict | None = None
-        best: tuple[int, OutT] | None = None  # (number of quality problems, output) of the best usable attempt
+        best: tuple[tuple, OutT] | None = None  # (score, output) of the best usable attempt
         for n in range(1, self.max_attempts + 1):
             reply: Reply = model.call(msgs, self.output_model)
             last = reply.args
@@ -123,12 +138,19 @@ class Agent(Generic[InT, OutT]):
                 attempt.problems = self.check(inp, out)
                 if not attempt.problems:
                     attempt.warnings = self.quality(inp, out)
-                    if best is None or len(attempt.warnings) < best[0]:
-                        best = (len(attempt.warnings), out)
+                    score = self.score(inp, out, attempt.warnings)
+                    before = best[0] if best else None
+                    if best is None or score < best[0]:
+                        best = (score, out)
+                    if before is not None and score >= before:
+                        # a retry that got no closer: a third one rarely does (the real runs spent
+                        # 20-35 s per attempt on a length the replay couldn't give). Go on with the best.
+                        break
             except ValidationError as e:
                 attempt.problems = [f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()]
-            if not attempt.problems and not attempt.warnings:
-                return AgentResult(out, attempts, self.prompt.ref)
+            if not attempt.problems and not self.worth_a_retry(attempt.warnings):
+                # passes, or breaks only rules not worth another call: they reach the reviewer as warnings
+                return AgentResult(out, attempts, self.prompt.ref, warnings=attempt.warnings)
             msgs = msgs + [HumanMessage(
                 "上次提交的结果如下：\n```json\n" + json.dumps(reply.args, ensure_ascii=False) + "\n```\n"
                 "存在以下问题，请全部修正后重新提交：\n"

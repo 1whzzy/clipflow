@@ -4,6 +4,7 @@ saved state on new code.
 
 Adding a workflow = writing its class under `workflows/` and adding one line to `WORKFLOWS`.
 """
+import threading
 from importlib import import_module
 from pathlib import Path
 from typing import ClassVar, Protocol
@@ -60,6 +61,14 @@ MODULES: dict[str, str] = {
 
 # A business module's health checks, shown on 运行状态: name → "module:function" returning a list of
 # {name, ok, message, ms?}. Run in the background every few minutes by the API process (ops.py).
+# Long-running services of a business module, started and supervised by `python -m foundation.dev` next
+# to the workers: name → the arguments after `python`.
+SERVICES: dict[str, list[str]] = {
+    # Paused 2026-11-28 at the user's request until the model relay has credit again. To turn it back on,
+    # restore this line and restart `python -m foundation.dev`:
+    # "intake-watch": ["-m", "workflows.watch", "material"],  # new replays / footage / product sheets → library
+}
+
 CHECKS: dict[str, str] = {
     "clipflow": "clipflow.health:checks",  # the model gateway, the GPU
 }
@@ -133,6 +142,7 @@ class Registry:
     def __init__(self, entries: dict[str, str | type] | None = None):
         self._entries = dict(WORKFLOWS if entries is None else entries)
         self._loaded: dict[str, Workflow] = {}
+        self._lock = threading.Lock()  # the worker's warm-up thread loads workflows too
 
     def types(self) -> list[str]:
         return sorted(self._entries)
@@ -140,15 +150,16 @@ class Registry:
     def load(self, workflow_type: str, version: int | None = None) -> Workflow:
         if workflow_type not in self._entries:
             raise UnknownWorkflow(f"unknown workflow type {workflow_type!r}; registered: {self.types()}")
-        if workflow_type not in self._loaded:
-            target = self._entries[workflow_type]
-            if isinstance(target, str):
-                module, _, attr = target.partition(":")
-                target = getattr(import_module(module), attr)
-            wf = target()
-            if wf.type != workflow_type:
-                raise TypeError(f"{target} declares type {wf.type!r}, registered as {workflow_type!r}")
-            self._loaded[workflow_type] = wf
+        with self._lock:
+            if workflow_type not in self._loaded:
+                target = self._entries[workflow_type]
+                if isinstance(target, str):
+                    module, _, attr = target.partition(":")
+                    target = getattr(import_module(module), attr)
+                wf = target()
+                if wf.type != workflow_type:
+                    raise TypeError(f"{target} declares type {wf.type!r}, registered as {workflow_type!r}")
+                self._loaded[workflow_type] = wf
         wf = self._loaded[workflow_type]
         if version is not None and version != wf.version:
             raise VersionMismatch(f"task needs {workflow_type} version {version}; this worker has version {wf.version}")

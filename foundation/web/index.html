@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>智能工作平台</title>
-  <link rel="stylesheet" href="/app.css?v=feishu-login">
+  <link rel="stylesheet" href="/app.css?v=kb-9">
 </head>
 <body>
   <main class="login-page" id="login" hidden>
@@ -23,39 +23,45 @@
   </main>
   <div class="app-layout" id="layout" hidden>
     <aside class="sider" aria-label="导航">
-      <div class="sidebar-brand">
-        <a class="brand-link" href="#/" aria-label="首页">
-          <span class="brand-logo" id="brand-logo">智</span><span class="brand-name" id="brand-name">智能工作平台</span>
-        </a>
-        <button type="button" class="sidebar-header-action" id="collapse" aria-label="折叠侧边栏" title="折叠侧边栏"
-          data-icon="panel"></button>
+      <div class="sider-top">
+        <div class="sidebar-brand">
+          <a class="brand-link" href="#/" aria-label="首页">
+            <span class="brand-logo" id="brand-logo">智</span><span class="brand-name" id="brand-name">智能工作平台</span>
+          </a>
+          <button type="button" class="icon-btn" id="collapse" aria-label="折叠侧边栏" title="折叠侧边栏" data-icon="panel"></button>
+        </div>
+        <a class="new-btn" href="#/new" data-nav="new" title="新建任务"><i data-icon="plus"></i><span>新建任务</span></a>
       </div>
-      <nav class="nav">
-        <a class="nav-item primary-action" href="#/new" data-nav="new" title="新建任务">
-          <i data-icon="pen"></i><span class="nav-text">新建任务</span></a>
-        <a class="nav-item" href="#/" data-nav="home" title="首页"><i data-icon="home"></i><span class="nav-text">首页</span></a>
-        <a class="nav-item" href="#/tasks" data-nav="tasks" title="所有任务"><i data-icon="list"></i><span class="nav-text">任务</span></a>
-        <a class="nav-item" href="#/status" data-nav="status" title="运行状态">
-          <i data-icon="activity"></i><span class="nav-text">运行状态</span></a>
-      </nav>
-      <div class="nav-section">应用</div>
-      <nav class="nav app-nav" id="app-nav" aria-label="应用"></nav>
-      <div class="fill">
-        <div class="session-section-title">最近任务</div>
-        <div class="session-list" id="sessions"></div>
+      <div class="sider-scroll">
+        <nav class="nav" aria-label="工作台">
+          <a class="nav-item" href="#/" data-nav="home" title="首页"><i data-icon="home"></i><span class="nav-text">首页</span></a>
+          <a class="nav-item" href="#/todo" data-nav="todo" title="我的待办"><i data-icon="inbox"></i><span class="nav-text">我的待办</span>
+            <span class="nav-count" id="todo-count"></span></a>
+          <a class="nav-item" href="#/tasks" data-nav="tasks" title="全部任务"><i data-icon="list"></i><span class="nav-text">全部任务</span></a>
+        </nav>
+        <div class="nav-section"><span>应用</span></div>
+        <nav class="nav app-nav" id="app-nav" aria-label="应用"></nav>
+        <div class="session-block">
+          <div class="nav-section"><span>最近</span></div>
+          <div class="session-list" id="sessions"></div>
+        </div>
       </div>
-      <div class="foo">
+      <div class="sider-foot">
         <label class="user-info" title="审核记录里的署名">
           <span class="avatar" id="avatar">?</span>
           <input id="me" placeholder="你的名字（审核署名）" maxlength="40" autocomplete="off">
         </label>
-        <a class="small login-setup" href="/?login=setup" id="login-setup" hidden>飞书登录未配置</a>
-        <button type="button" class="ghost" id="logout" hidden>退出登录</button>
+        <div class="foot-links">
+          <a class="foot-link" href="#/status" data-nav="status" title="运行状态"><i data-icon="activity"></i><span>运行状态</span></a>
+          <span class="spacer"></span>
+          <a class="foot-link login-setup" href="/?login=setup" id="login-setup" hidden>飞书登录未配置</a>
+          <button type="button" class="ghost" id="logout" hidden>退出登录</button>
+        </div>
       </div>
     </aside>
     <main id="app-router-view"><div id="app"><p class="muted page-pad">加载中…</p></div></main>
   </div>
   <div id="toast" hidden></div>
-  <script src="/app.js?v=feishu-login"></script>
+  <script src="/app.js?v=kb-9"></script>
 </body>
 </html>

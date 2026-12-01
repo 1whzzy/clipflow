@@ -57,6 +57,11 @@ class StoryboardAgent(Agent[StoryboardInput, StoryboardAnswer]):
     input_model = StoryboardInput
     output_model = StoryboardAnswer
     tier = "creative"
+    hidden_fields = {"run_id", "plan_version"}
+
+    def cache_key(self, inp, models):
+        # These fields belong to the Plan that to_plan builds for this run, not to the model answer.
+        return super().cache_key(inp.model_copy(update={"run_id": "", "plan_version": 0}), models)
 
     def check(self, inp, out):
         """Integrity: exactly one shot per item, in order (the words and durations are copied from them)."""

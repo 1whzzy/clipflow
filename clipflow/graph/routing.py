@@ -6,6 +6,7 @@ from langgraph.graph import END
 from langgraph.runtime import Runtime
 
 from ..contracts import Decision, QCReport, Review
+from ..rules import PICK_CHECKS
 from .context import RunContext
 from .state import RunState
 
@@ -27,6 +28,16 @@ def after_locate(state: RunState) -> str:
     return "refine_words" if state.get("blocks") else "locate_product"
 
 
+def after_look(state: RunState) -> str:
+    """6 → 7, or back to 3 with the product's next replay when this one hardly has it."""
+    return "transcribe" if state.get("next_replay") else "select_quotes"
+
+
+def after_pick(state: RunState) -> str:
+    """7 → on, or back to 3 with the product's next replay when this one gave too little for a video."""
+    return "transcribe" if state.get("next_replay") else END
+
+
 def after_slice_front(state: RunState) -> str:
     return END if state.get("status") == "cancelled" else "storyboard"
 
@@ -42,7 +53,9 @@ def after_review(state: RunState, runtime: Runtime[RunContext]) -> str:
         return END
     human_edit = state.get("plan_by") == "human"  # never let an agent overwrite a reviewer's edits
     if review.verdict == "revise" and not human_edit and state.get("review_round", 0) <= ctx.limits.review_rounds:
-        targets = {f.fix_at for f in review.findings if f.severity == "fix"}
+        targets = {f.fix_at for f in review.findings if f.severity == "fix" and not already_tried(f, state)}
+        if not targets:
+            return "build_timeline" if state.get("phase") == "video" else "confirm_plan"
         if "content" in targets:
             return "slice_front" if state["mode"] == "slice" else "prepare_script"
         if "storyboard" in targets:
@@ -52,6 +65,15 @@ def after_review(state: RunState, runtime: Runtime[RunContext]) -> str:
     # block approval there (nodes/_human.py)
     # (confirm_plan passes straight through when confirmation is turned off for the run)
     return "build_timeline" if state.get("phase") == "video" else "confirm_plan"
+
+
+def already_tried(f, state: RunState) -> bool:
+    """A content finding that select_quotes already worked on, so picking again would only repeat it:
+    the model's findings on the lines (reworked when the lines were picked) and the word / length
+    rules the pick checks itself. Those go to the reviewer instead of another round."""
+    if f.fix_at != "content" or not state.get("quotes_vetted"):
+        return False
+    return f.rule_id.startswith("llm.") or f.rule_id in PICK_CHECKS
 
 
 def after_confirm(state: RunState, runtime: Runtime[RunContext]) -> str:

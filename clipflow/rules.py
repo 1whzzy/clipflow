@@ -15,13 +15,43 @@ from .settings import config
 # Findings a reviewer may NOT waive: they are fact and compliance errors, and the pilot's target
 # for them in delivered videos is zero (spec 2.2). Everything else (structure, variety, the
 # compliance agent's style findings) a reviewer may accept, with a reason.
+# Content rules select_quotes also checks on its own pick (agents/script.py, with retries). In slice
+# mode a rework for one of these asks the same agent the same thing again; on the real runs it never
+# helped and cost ~85 s (pick + storyboard + footage match), so the finding goes to the reviewer.
+PICK_CHECKS = {
+    "rule.banned_word", "rule.price_unverified", "rule.unverified_claim", "rule.hesitation",
+    "rule.opening_connective", "rule.too_short", "rule.order_talk",
+}
 MUST_FIX = {
     "rule.banned_word", "rule.price_unverified", "rule.price_mismatch", "rule.unverified_claim",
-    "rule.caption_edit", "rule.too_short",
+    "rule.caption_edit", "rule.too_short", "rule.order_talk",
 }
 # A plan under this share of the shortest allowed length isn't a video: the replay simply doesn't
 # talk about the product long enough (2026-11-27: a 4 s "video" from a replay part with one mention).
 TOO_SHORT_SHARE = 0.5
+
+
+def order_talk(text: str, patterns: list[str]) -> str | None:
+    """Size, weight or ordering talk in this text (2026-11-30 review: it doesn't explain the product)."""
+    for p in patterns:
+        if m := re.search(p, text):
+            return m.group(0)
+    return None
+
+
+@dataclass(frozen=True)
+class Bar:
+    """What a video must reach to be approved: the edit approved on 2026-11-30 (22 pictures in 32.6 s, the
+    longest 2.7 s, a third of it product close-ups), with a little room."""
+
+    max_average_picture_ms: int = 2200
+    max_picture_ms: int = 3600  # a phrase is never cut to shorten a picture
+    min_product_share: float = 0.2
+    min_anchor_share: float = 0.35  # her on screen (the approved edit: 0.67), and the opening is her
+    max_caption_chars: int = 14
+    min_caption_ms: int = 300
+    max_peak_db: float = -1.0
+    min_length_share: float = 0.7  # of the shortest length asked for
 
 
 @dataclass(frozen=True)
@@ -38,17 +68,31 @@ class Rules:
     caption_cue_chars: int = 16
     min_quote_ms: int = 1200
     opening_hedges: list[str] = field(default_factory=list)
-    max_quote_ms: int = 8000
-    max_quotes: int = 8
+    max_quote_ms: int = 12000
+    max_quotes: int = 6
     max_per_point: int = 2
     live_room_phrases: list[str] = field(default_factory=list)
     list_markers: list[str] = field(default_factory=list)
+    picture_distractions: list[str] = field(default_factory=list)
+    order_talk: list[str] = field(default_factory=list)  # patterns: sizes, weights, ordering (not about the product)
+    chat_phrases: list[str] = field(default_factory=list)  # said to the live room, not about the product
+    invented_lines: list[str] = field(default_factory=list)
+    undercuts: list[str] = field(default_factory=list)
+    cut_lead_ms: int = 120  # room before a quote's first word
+    cut_tail_ms: int = 350  # room after its last word, so the syllable isn't clipped
+    min_ending_ms: int = 2500  # a closing line shorter than this ends the video abruptly
+    end_card: bool = False  # the product name / colours / price card over the last shot
+    fade_out_ms: int = 500  # the video and its sound fade out over the last shot's final moment  # complaints that undercut the product, anywhere in a video
+    finish: bool = True  # the house editing style (clipflow/finish.py) and its quality bar
+    bar: Bar = Bar()
+    caption_fixes: dict[str, str] = field(default_factory=dict)  # ASR mishearings → the right words, in captions  # in a frame's action: not for the screen
     selling_point_priority: dict[str, list[str]] = field(default_factory=dict)
 
     @classmethod
     def load(cls) -> Rules:
         cfg = config()
         r = cfg.get("rules", {})
+        r = {**r, "bar": Bar(**cfg.get("quality_bar", {}))}
         return cls(**{k: r[k] for k in cls.__dataclass_fields__ if k in r},
                    selling_point_priority=cfg.get("selling_point_priority", {}))
 
@@ -96,6 +140,9 @@ def plan_rule_findings(plan: Plan, product: Product, rules: Rules) -> list[Findi
             elif not product.price_verified:
                 out.append(Finding(rule_id="rule.price_unverified", severity="fix", seq=shot.seq,
                                    detail="价格尚未核实（price_verified=false），不能出现在成片里", fix_at="content"))
+        if w := order_talk(text, rules.order_talk):
+            out.append(Finding(rule_id="rule.order_talk", severity="fix", seq=shot.seq, fix_at="content",
+                               detail=f"尺码/下单话术「{w}」，和商品卖点无关"))
         for h in rules.hesitations:
             if h in shot.line:
                 out.append(Finding(rule_id="rule.hesitation", severity="fix", seq=shot.seq,

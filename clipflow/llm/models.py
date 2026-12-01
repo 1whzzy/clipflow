@@ -67,12 +67,55 @@ class ChatModel:
         # Function calling works on every model the relay offers (probe_models.py); json_schema mode does not.
         bound = llm.bind_tools([schema], tool_choice=schema.__name__)
         t0 = time.monotonic()
-        msg = bound.invoke(messages)
+        try:
+            msg = bound.invoke(messages)
+        except Exception as e:  # noqa: BLE001
+            if out_of_quota(e):
+                raise QuotaExhausted(self.name) from e
+            raise
         calls = getattr(msg, "tool_calls", None) or []
         args = calls[0]["args"] if calls else _json_or_empty(msg.content)
         usage = getattr(msg, "usage_metadata", None) or {}
         return Reply(args=args, model=self.name, seconds=time.monotonic() - t0,
                      tokens_in=usage.get("input_tokens", 0), tokens_out=usage.get("output_tokens", 0))
+
+
+QUOTA_WORDS = ("额度不足", "余额不足", "预扣费额度失败", "剩余额度", "insufficient_quota", "insufficient quota",
+               "quota exceeded")
+
+
+class QuotaExhausted(RuntimeError):
+    """The relay account has no credit left. Not retried: every call fails the same way until someone
+    tops it up (2026-11-28: the relay answered 500 「用户额度不足」, retried three times per call, and the
+    task failed with the message garbled)."""
+
+    def __init__(self, model: str):
+        super().__init__(f"模型中转账户额度不足（{model}）：请联系管理员充值后重试。")
+
+
+def out_of_quota(e: BaseException) -> bool:
+    text = " ".join(str(x) for x in (e, getattr(e, "message", ""), getattr(e, "body", "")) if x)
+    return any(w in text.lower() for w in QUOTA_WORDS)
+
+
+def relay_trouble(e: BaseException) -> tuple[float, str] | None:
+    """(seconds to wait, reason) when `e` (or what caused it) means the model relay can't serve now,
+    not that the task is wrong: out of credit (wait 30 min), unreachable, overloaded or failing (5 min).
+    None for anything else. Platform workflows turn this into a deferral instead of a failure."""
+    import openai
+
+    seen, x = 0, e
+    while x is not None and seen < 10:
+        if isinstance(x, QuotaExhausted) or out_of_quota(x):
+            return 1800, "模型中转账户额度不足，充值后自动继续"
+        if isinstance(x, (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError,
+                          TimeoutError, ConnectionError)):
+            return 300, f"模型网关暂时不可用（{type(x).__name__}），稍后自动重试"
+        status = getattr(x, "status_code", None)
+        if isinstance(status, int) and (status >= 500 or status == 429):
+            return 300, f"模型网关暂时不可用（{status}），稍后自动重试"
+        x, seen = x.__cause__ or x.__context__, seen + 1
+    return None
 
 
 def _json_or_empty(content) -> dict:

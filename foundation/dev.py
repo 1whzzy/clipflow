@@ -4,7 +4,7 @@ worker process per workflow type, kept running. Ctrl+C stops everything.
     .\.venv\Scripts\python.exe -m foundation.dev                  # workers for every workflow type
     .\.venv\Scripts\python.exe -m foundation.dev --types echo     # only the test workflow
 
-Open http://127.0.0.1:8100/ for the workbench. The schema must exist (python -m foundation.db migrate).
+Open http://127.0.0.1:1118/ for the workbench. The schema must exist (python -m foundation.db migrate).
 The worker processes are separate, as in production: restarting the API doesn't touch a running task.
 
 A process that exits (a crash, the database gone at start-up) is started again, after 1 s, then 2,
@@ -84,11 +84,16 @@ class Supervisor:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--types", default="clip,echo,report,ingest", help="one worker process per type (comma-separated)")
+    p.add_argument("--no-services", action="store_true", help="workers and API only (no registry.SERVICES)")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     procs = [Proc(f"worker {t.strip()}", [sys.executable, "-m", "foundation.worker", "--types", t.strip()])
              for t in args.types.split(",") if t.strip()]
     procs.append(Proc("api", [sys.executable, "-m", "foundation.api"]))
+    if not args.no_services:
+        from .registry import SERVICES
+
+        procs += [Proc(name, [sys.executable, *argv]) for name, argv in SERVICES.items()]
     sup = Supervisor(procs)
     sup.start()
     try:

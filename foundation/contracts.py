@@ -142,5 +142,15 @@ class Stop(Exception):  # noqa: N818  a signal, not an error
         self.reason = reason
 
 
+class Deferred(Exception):  # noqa: N818  a signal, not an error
+    """Raised by a workflow when it can't go on right now for a reason outside the task (the model relay
+    is out of credit or unreachable): the task goes back to the queue to start again after `seconds`,
+    from its own save point, instead of failing. Deferrals don't count as attempts."""
+
+    def __init__(self, seconds: float, reason: str):
+        super().__init__(reason)
+        self.seconds, self.reason = seconds, reason
+
+
 class BadOutput(Exception):
     """A workflow said it finished but a required file is missing."""

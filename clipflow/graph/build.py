@@ -68,8 +68,8 @@ def build_slice_front() -> StateGraph:
     g.add_edge("transcribe", "locate_product")
     g.add_conditional_edges("locate_product", routing.after_locate, ["refine_words", "locate_product", END])
     g.add_edge("refine_words", "look")
-    g.add_edge("look", "select_quotes")
-    g.add_edge("select_quotes", END)
+    g.add_conditional_edges("look", routing.after_look, ["transcribe", "select_quotes"])
+    g.add_conditional_edges("select_quotes", routing.after_pick, ["transcribe", END])
     return g
 
 

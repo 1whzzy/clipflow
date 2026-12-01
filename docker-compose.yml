@@ -3,7 +3,11 @@
 
 services:
   postgres:
-    image: postgres:18
+    # postgres:18 plus the pgvector extension (the knowledge base), built from docker/postgres/Dockerfile.
+    # Not a prebuilt pgvector image: those carry another Postgres minor version (18.2 vs 18.7) or OS,
+    # which breaks restoring our backups or changes text collation under the indexes.
+    build: ./docker/postgres
+    image: clipflow-postgres:18-pgvector
     container_name: clipflow-postgres
     restart: unless-stopped
     environment:

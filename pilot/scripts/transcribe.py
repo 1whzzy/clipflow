@@ -10,7 +10,9 @@ Examples:
   python transcribe.py replay.mp4 --windows 690-950,1280-1520 --words --name words
 """
 import argparse
+import os
 import re
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -50,6 +52,11 @@ def is_prompt_echo(text):
     return not re.sub(r"[\s，。！？、,.!?;；:：]", "", rest)
 
 
+def thin(rows, seconds):
+    """Far fewer words than anybody speaks in this time (a selling stretch has 4-5 characters a second)."""
+    return seconds > 8 and sum(len(r["text"]) for r in rows) < 1.2 * seconds
+
+
 def parse_windows(text):
     out = []
     for part in text.split(","):
@@ -59,6 +66,9 @@ def parse_windows(text):
 
 
 def main():
+    # progress lines go to a worker's log; on a Chinese Windows that is GBK, which can't print every
+    # character Whisper returns (a U+FFFD killed a finished 6-hour transcription, 2026-11-28)
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("video")
     p.add_argument("--start", help="window start (seconds or hh:mm:ss)")
@@ -70,7 +80,11 @@ def main():
     p.add_argument("--words", action="store_true",
                    help="also keep word timestamps (needed for exact cuts and caption timing)")
     p.add_argument("--name", default="transcript", help="output file name without extension")
+    p.add_argument("--parent-pid", type=int, help="end when this process is gone (the worker that started us)")
+    p.add_argument("--batch", type=int, default=int(os.environ.get("WHISPER_BATCH", "0")),
+                   help="batched inference with this batch size (0 = one chunk at a time)")
     args = p.parse_args()
+    common.watch_parent(args.parent_pid)
 
     video = Path(args.video)
     if args.windows:
@@ -84,29 +98,60 @@ def main():
     from faster_whisper import WhisperModel
 
     t0 = time.time()
-    model = WhisperModel(common.resolve_whisper_model(args.model), device="cuda", compute_type="float16",
-                         download_root=str(common.ROOT / "models"))
     rows, total_audio = [], 0.0
     with tempfile.TemporaryDirectory() as tmp:
-        for n, (start, end) in enumerate(windows):
+        wavs = []
+        for n, (start, end) in enumerate(windows):  # reading the replay is disk work: before the GPU slot
             wav = Path(tmp) / f"audio{n}.wav"
             extract_audio(video, start, end, wav)
-            segments, info = model.transcribe(
-                load_wav(wav), language=args.language, vad_filter=True, beam_size=5,
-                initial_prompt="以下是直播带货的普通话内容，请使用简体中文。",
-                word_timestamps=args.words,
-            )
-            for seg in segments:
-                text = seg.text.strip()
-                if is_prompt_echo(text):  # Whisper repeating its prompt over music or silence
-                    continue
-                row = {"start": round(seg.start + start, 2), "end": round(seg.end + start, 2), "text": text}
-                if args.words and seg.words:
-                    row["words"] = [{"start": round(w.start + start, 2), "end": round(w.end + start, 2),
-                                     "word": w.word} for w in seg.words]
-                rows.append(row)
-                print(f"[{common.fmt_ts(row['start'])}] {row['text']}", flush=True)
-            total_audio += info.duration
+            wavs.append(wav)
+        with common.gpu_slot(video.name):  # one Whisper job on the GPU at a time (common.gpu_slot)
+            model = WhisperModel(common.resolve_whisper_model(args.model), device="cuda", compute_type="float16",
+                                 download_root=str(common.ROOT / "models"))
+            if args.batch:  # chunks side by side: 4.5x faster on long replays (10 min of audio: 26 s, not 117)
+                from faster_whisper import BatchedInferencePipeline
+
+                # No prompt here: in batched mode it is repeated for every chunk, and the model then
+                # stopped early and lost over half the text. Without it the output was still
+                # Simplified Chinese, 0.95 similar to one-at-a-time, minus most filler sounds, plus
+                # an occasional missed short phrase. So: the full-replay pass (finding products) only;
+                # the word-timed pass over selling stretches stays exact (2026-11-28 benchmark).
+                engine = BatchedInferencePipeline(model=model)
+                extra = {"batch_size": args.batch, "without_timestamps": False, "initial_prompt": None}
+            else:
+                engine, extra = model, {"initial_prompt": PROMPT}
+            for (start, _end), wav in zip(windows, wavs, strict=True):
+                audio = load_wav(wav)
+
+                def rows_of(engine, extra):
+                    out = []
+                    segments, info = engine.transcribe(audio, language=args.language, vad_filter=True, beam_size=5,
+                                                       word_timestamps=args.words, **extra)
+                    for seg in segments:
+                        text = seg.text.strip()
+                        if is_prompt_echo(text):  # Whisper repeating its prompt over music or silence
+                            continue
+                        row = {"start": round(seg.start + start, 2), "end": round(seg.end + start, 2), "text": text}
+                        if args.words and seg.words:
+                            row["words"] = [{"start": round(w.start + start, 2), "end": round(w.end + start, 2),
+                                             "word": w.word} for w in seg.words]
+                        out.append(row)
+                    return out, info.duration
+
+                found, duration = rows_of(engine, extra)
+                if args.words and thin(found, duration):
+                    # one chunk at a time with the prompt heard only the music (subtitle credits, or nothing)
+                    # where the batched pass heard her: 10.31.5, 2026-11-30
+                    from faster_whisper import BatchedInferencePipeline
+
+                    again, _ = rows_of(BatchedInferencePipeline(model=model),
+                                       {"batch_size": 4, "without_timestamps": False, "initial_prompt": None})
+                    if sum(len(r["text"]) for r in again) > sum(len(r["text"]) for r in found):
+                        found = again
+                rows += found
+                for row in found:
+                    print(f"[{common.fmt_ts(row['start'])}] {row['text']}", flush=True)
+                total_audio += duration
 
     common.save_json(out_dir / f"{args.name}.json", {
         "source": str(video.resolve()), "windows": windows, "model": args.model,

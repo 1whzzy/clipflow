@@ -35,7 +35,7 @@ def open_pool(url: str, schema: str, max_size: int = 8) -> ConnectionPool:
     (`application_name`), which shows who is connected and lets the tests cut exactly their own."""
     valid_schema(schema)
     return ConnectionPool(url, min_size=1, max_size=max_size, open=True, check=ConnectionPool.check_connection,
-                          kwargs={"row_factory": dict_row, "options": f"-c search_path={schema}",
+                          kwargs={"row_factory": dict_row, "options": f"-c search_path={schema},public",
                                   "application_name": f"foundation-{schema}"})
 
 
@@ -48,7 +48,7 @@ def migrate(url: str, schema: str, to: int | None = None, files: list[Path] = MI
     with psycopg.connect(url) as conn, conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"foundation-migrate:{schema}",))
         conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
-        conn.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
+        conn.execute(sql.SQL("SET LOCAL search_path TO {}, public").format(sql.Identifier(schema)))
         current = 0
         if conn.execute("SELECT to_regclass('meta') IS NOT NULL").fetchone()[0]:
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()

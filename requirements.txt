@@ -21,3 +21,9 @@ httpx==0.28.1                        # Feishu OAuth requests
 uvicorn==0.54.0
 # langsmith comes in with langchain. Leave LANGSMITH_TRACING unset: tracing would send
 # prompts and product data to an outside service.
+
+# Knowledge base (clipflow/knowledge): embeddings on the local GPU (the gateway has no embedding model).
+# PyTorch with CUDA 12.8 (the RTX 50 series needs it) comes from PyTorch's own index:
+#   .\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu128
+sentence-transformers==6.3.0          # runs intfloat/multilingual-e5-large (MIT); downloaded on first use
+opencv-python-headless==4.10.0.84   # is the anchor in the picture (faces / people, 4 per second); no model download

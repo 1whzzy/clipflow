@@ -77,6 +77,9 @@ class RunOptions(Part):
     hook_style: str = "any"  # 痛点 / 福利价格 / 效果展示 / 悬念提问 / 场景, or any
     hook_keywords: list[str] = []  # the first sentence must say one of these
     must_mention: list[str] = []
+    # 商品特写版: lines about fabric, colour or cut play over close-up footage of the product (up to two thirds
+    # the shots; the opening starts on her), the anchor's voice under them. Off: her live picture wherever it works
+    closeups: bool = True
 
 
 class RunRequest(Contract):

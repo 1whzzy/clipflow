@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -59,6 +60,14 @@ def _ms(seconds: float) -> int:
 
 @dataclass
 class PilotASR:
+    _edge_lock: object = field(default_factory=threading.Lock, repr=False)
+    _quiet: dict = field(default_factory=dict, repr=False)  # (asset, start, end) → ms: storyboard and
+    # match_assets ask for the same cut points, and a rework asks again
+
+    def warm(self) -> None:
+        """Import the prototype's ASR module ahead of the first run (about 4 s of imports)."""
+        import run_job  # noqa: F401
+
     def transcribe(self, asset_id: str, window: TimeRange | None = None) -> Transcript:
         import run_job
 
@@ -80,13 +89,177 @@ class PilotASR:
             words = [Word(w=w["word"], start_ms=_ms(w["start"]), end_ms=_ms(w["end"])) for w in c["words"] or []]
             lines.append(Line(i=n, start_ms=_ms(c["start"]), end_ms=max(_ms(c["end"]), _ms(c["start"]) + 1),
                               text=c["text"], words=words or None))
+        lines = self._with_missed(asset_id, ranges, lines)
         return Transcript(asset_id=asset_id, model="faster-whisper large-v3 (words)", lines=lines)
+
+    def _with_missed(self, asset_id: str, ranges: list[TimeRange], lines: list[Line]) -> list[Line]:
+        """The word pass plus the full transcript's lines where it heard nothing (music: it can lose 40 s of a
+        selling stretch). Those lines have no word times; their captions are timed by their length."""
+        try:
+            full = [ln for ln in self.transcribe(asset_id).lines
+                    if any(r.start_ms <= ln.start_ms and ln.end_ms <= r.end_ms for r in ranges)]
+        except Exception:  # noqa: BLE001
+            return lines
+        heard = [(ln.start_ms, ln.end_ms) for ln in lines]
+        missed = [ln for ln in full if not any(a < ln.end_ms and ln.start_ms < b for a, b in heard)]
+        if sum(len(ln.text) for ln in missed) < 25:  # a short phrase here and there is not a hole
+            return lines
+        both = sorted([*lines, *missed], key=lambda ln: ln.start_ms)
+        return [ln.model_copy(update={"i": n}) for n, ln in enumerate(both)]
+
+
+    def quietest(self, asset_id: str, start_ms: int, end_ms: int) -> int:
+        key = (asset_id, start_ms, end_ms)
+        if key not in self._quiet:
+            self._quiet[key] = self._measure_quietest(asset_id, start_ms, end_ms)
+        return self._quiet[key]
+
+    def speech_bounds(self, asset_id: str, first_start: int, last_end: int, prev_end: int | None,
+                      next_start: int | None) -> tuple[int, int]:
+        """Where a quote's sound really starts and ends, read from the audio (clipflow/audio_cut.py)."""
+        import numpy as np
+
+        from ..audio_cut import bounds, frames_db
+
+        key = ("bounds", asset_id, first_start, last_end, prev_end, next_start)
+        if key not in self._quiet:
+            t0 = max(0, first_start - 800)
+            raw = subprocess.run([common.ffmpeg_bin(), "-loglevel", "error", "-ss", f"{t0 / 1000:.3f}",
+                                  "-t", f"{(last_end + 1000 - t0) / 1000:.3f}", "-i", str(path_of(asset_id)),
+                                  "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"], capture_output=True).stdout
+            a = np.frombuffer(raw, np.int16).astype(np.float32) / 32768
+            e = frames_db(a)
+            self._quiet[key] = (bounds(e, t0, first_start, last_end, prev_end, next_start, voice=_voice(a))
+                                if len(e) > 20 else None)
+        if self._quiet[key] is None:
+            raise ValueError("no audio")
+        return self._quiet[key]
+
+    def pauses(self, asset_id: str, start_ms: int, end_ms: int) -> tuple[int, int] | None:
+        """(ms of pause before, ms of pause after) the stretch: the voice model's gaps nearest its two ends
+        (clipflow/audio_cut.py); 0 where the anchor runs straight on."""
+        import numpy as np
+
+        from ..audio_cut import gaps
+
+        out = []
+        for edge, before in ((start_ms, True), (end_ms, False)):
+            t0 = max(0, edge - 700)
+            raw = subprocess.run([common.ffmpeg_bin(), "-loglevel", "error", "-ss", f"{t0 / 1000:.3f}", "-t", "1.4",
+                                  "-i", str(path_of(asset_id)), "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                                 capture_output=True).stdout
+            voice = _voice(np.frombuffer(raw, np.int16).astype(np.float32) / 32768)
+            if voice is None:
+                return None
+            near = [g for g in gaps(voice, t0) if abs((g[1] if before else g[0]) - edge) <= 400]
+            out.append(max((b - a for a, b in near), default=0))
+        return out[0], out[1]
+
+    def check_edges(self, jobs: list[dict]) -> list[dict]:
+        """Each line listened to as it is cut (clipflow/edges.py): where it should start and end, and whether it
+        says its words. One subprocess for all that aren't known yet; asking again while it runs waits for it."""
+        with self._edge_lock:
+            folder = ROOT / "pilot" / "work" / "edges"
+            paths = [folder / (hashlib.sha256(json.dumps([EDGE_VERSION, j], sort_keys=True).encode()).hexdigest()[:20] + ".json")
+                     for j in jobs]
+            todo = [(j, p) for j, p in zip(jobs, paths, strict=True) if not p.exists()]
+            if todo:
+                folder.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory() as tmp:
+                    src, dst = Path(tmp) / "jobs.json", Path(tmp) / "out.json"
+                    src.write_text(json.dumps([{**j, "asset": str(path_of(j["asset"]))} for j, _ in todo],
+                                              ensure_ascii=False), encoding="utf-8")
+                    common.run_watched([sys.executable, str(PILOT / "edge_check.py"), str(src), str(dst),
+                                        "--parent-pid", str(os.getpid())])
+                    for (_, p), r in zip(todo, json.loads(dst.read_text(encoding="utf-8")), strict=True):
+                        with _writing(p) as part:
+                            part.write_text(json.dumps(r, ensure_ascii=False), encoding="utf-8")
+            return [json.loads(p.read_text(encoding="utf-8")) for p in paths]
+
+    def inner_pauses(self, asset_id: str, start_ms: int, end_ms: int) -> list[tuple[int, int]]:
+        """[(start, end)] of the pauses in this stretch, from the voice model (clipflow/finish.py)."""
+        import numpy as np
+
+        from ..audio_cut import gaps
+
+        key = ("inner", asset_id, start_ms, end_ms)
+        if key not in self._quiet:
+            t0 = max(0, start_ms - 320)
+            raw = subprocess.run([common.ffmpeg_bin(), "-loglevel", "error", "-ss", f"{t0 / 1000:.3f}",
+                                  "-t", f"{(end_ms + 320 - t0) / 1000:.3f}", "-i", str(path_of(asset_id)), "-vn", "-ac",
+                                  "1", "-ar", "16000", "-f", "s16le", "-"], capture_output=True).stdout
+            voice = _voice(np.frombuffer(raw, np.int16).astype(np.float32) / 32768)
+            self._quiet[key] = [] if voice is None else gaps(voice, t0)
+        return self._quiet[key]
+
+    def loudness(self, asset_id: str, start_ms: int, end_ms: int) -> float | None:
+        """RMS level of this stretch of audio in dBFS (the knowledge base: is the anchor audible?)."""
+        import numpy as np
+
+        raw = subprocess.run([common.ffmpeg_bin(), "-loglevel", "error", "-ss", f"{start_ms / 1000:.3f}",
+                              "-t", f"{max(0.05, (end_ms - start_ms) / 1000):.3f}", "-i", str(path_of(asset_id)),
+                              "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"], capture_output=True).stdout
+        a = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
+        if not len(a):
+            return None
+        rms = float(np.sqrt(np.mean(a * a)))
+        return round(20 * np.log10(rms), 1) if rms > 0 else -120.0
+
+    def _measure_quietest(self, asset_id: str, start_ms: int, end_ms: int) -> int:
+        import numpy as np
+
+        if end_ms - start_ms < 30:
+            return start_ms
+        raw = subprocess.run([common.ffmpeg_bin(), "-loglevel", "error", "-ss", f"{start_ms / 1000:.3f}",
+                              "-t", f"{(end_ms - start_ms) / 1000:.3f}", "-i", str(path_of(asset_id)), "-vn",
+                              "-ac", "1", "-ar", "16000", "-f", "s16le", "-"], capture_output=True).stdout
+        a = np.frombuffer(raw, np.int16).astype(np.float32)
+        w = 160  # 10 ms
+        if len(a) < w:
+            return start_ms
+        energy = (a[:len(a) // w * w].reshape(-1, w) ** 2).mean(axis=1)
+        return start_ms + int(np.argmin(energy)) * 10 + 5
+
+
+EDGE_VERSION = 2  # of clipflow/edges.py and edge_check.py: a change there asks again
+_vad = None
+
+
+def _voice(samples):
+    """Speech probability per 32 ms (Silero VAD, bundled with faster-whisper, on the CPU); None if it
+    can't run (then the cut is placed by loudness alone)."""
+    global _vad
+    import numpy as np
+
+    try:
+        if _vad is None:
+            from faster_whisper.vad import get_vad_model
+
+            _vad = get_vad_model()
+        n = len(samples) // 512 * 512
+        # a copy: the model writes into its input, and a buffer read straight from ffmpeg is read-only
+        return _vad(np.array(samples[:n], dtype=np.float32)).reshape(-1) if n else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ---- frames ---------------------------------------------------------------------------------------
 
 @dataclass
 class PilotFrames:
+    _absent: dict = field(default_factory=dict, repr=False)
+    _faces: dict = field(default_factory=dict, repr=False)
+
+    def face(self, asset_id: str, at_ms: int) -> tuple[float, float, float, float] | None:
+        """Where her face is around this moment, as shares of the frame; None when none is found twice."""
+        key = (asset_id, at_ms // 200)
+        if key not in self._faces:
+            try:
+                self._faces[key] = _find_face(path_of(asset_id), at_ms)
+            except Exception:  # noqa: BLE001  (no OpenCV, unreadable frame: framed on the middle)
+                self._faces[key] = None
+        return self._faces[key]
+
     def sample(self, asset_id: str, ranges: list[TimeRange], every_ms: int) -> list[Frame]:
         import vision
 
@@ -94,10 +267,96 @@ class PilotFrames:
         folder = ROOT / "pilot" / "work" / video.stem / "frames"
         times = vision.grid_times([(r.start_ms / 1000, r.end_ms / 1000) for r in ranges], every_ms / 1000)
         frames = []
-        for n, t in enumerate(times):
-            out = vision.extract_frame(video, t, folder / f"t{t:07.1f}.jpg")
-            frames.append(Frame(index=n, asset_id=asset_id, at_ms=_ms(t), path=str(out)))
+        for t in times:
+            try:
+                out = vision.extract_frame(video, t, folder / f"t{t:07.1f}.jpg")
+            except Exception:  # noqa: BLE001  one unreadable frame is a gap in the grid, not a failed task
+                continue
+            frames.append(Frame(index=len(frames), asset_id=asset_id, at_ms=_ms(t), path=str(out)))
         return frames
+
+
+    def absent(self, asset_id: str, start_ms: int, end_ms: int, min_ms: int | None = None) -> list[tuple[int, int]]:
+        """Cache the presence check per source window, including when matching footage again."""
+        key = (asset_id, start_ms, end_ms, min_ms)
+        if key not in self._absent:
+            self._absent[key] = absent_spans(path_of(asset_id), start_ms, end_ms, min_ms or ABSENT_MS)
+        return self._absent[key]
+
+
+# Someone counts as in the picture when OpenCV finds a face (front or side), or failing that a person
+# (HOG): an anchor leaning in to show the fabric or turning round loses her face for a frame or two,
+# not more. Measured 2026-11-28 on three videos: good live shots never missed more than 1 frame in a
+# row at 4 per second; the anchor bending out of frame missed 8 (2 s).
+PRESENCE_FPS = 4
+ABSENT_MS = 1250  # shorter gaps are a turn or a lean
+_local = threading.local()  # OpenCV's detectors are not safe to share between threads:
+# shared, the parallel checks of one plan failed at random and a bend-out was kept (2026-11-28)
+
+
+def _presence_detectors():
+    if getattr(_local, "detectors", None) is None:
+        import cv2
+
+        hog = cv2.HOGDescriptor()
+        hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+        _local.detectors = (cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml"),
+                            cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_profileface.xml"), hog)
+    return _local.detectors
+
+
+def _find_face(video: Path, at_ms: int):
+    import cv2
+    import numpy as np
+
+    w, h = 540, 960
+    raw = subprocess.run([common.ffmpeg_bin(), "-v", "error", "-ss", f"{max(0, at_ms - 400) / 1000:.3f}", "-t", "0.9",
+                          "-i", str(video), "-vf", f"fps=4,scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                         capture_output=True).stdout
+    front, side, _ = _presence_detectors()
+    found = []
+    for g in np.frombuffer(raw, np.uint8)[:len(raw) // (w * h) * w * h].reshape(-1, h, w):
+        boxes = [b for d in (front, side) for b in d.detectMultiScale(g, 1.1, 5, minSize=(34, 34)) if b[1] < h * 0.6]
+        if boxes:
+            found.append(max(boxes, key=lambda b: b[2]))
+    if len(found) < 2:
+        return None
+    x, y, fw, fh = np.median(np.array(found), axis=0)
+    if max(abs(b[0] - x) for b in found) > 0.12 * w:  # not the same thing twice
+        return None
+    return float(x / w), float(y / h), float(fw / w), float(fh / h)
+
+
+def absent_spans(video: Path, start_ms: int, end_ms: int, min_ms: int = ABSENT_MS) -> list[tuple[int, int]]:
+    """[(start_ms, end_ms)] where nobody is in view for at least `min_ms`. Without OpenCV: [] (not checked)."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return []
+    w, h = 270, 480
+    raw = subprocess.run([common.ffmpeg_bin(), "-v", "error", "-ss", f"{start_ms / 1000:.3f}",
+                          "-t", f"{(end_ms - start_ms) / 1000:.3f}", "-i", str(video),
+                          "-vf", f"fps={PRESENCE_FPS},scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                         capture_output=True).stdout
+    front, side, hog = _presence_detectors()
+    seen = []
+    for frame in np.frombuffer(raw, np.uint8)[: len(raw) // (w * h) * w * h].reshape(-1, h, w):
+        g = cv2.equalizeHist(frame)
+        face = (len(front.detectMultiScale(g, 1.1, 4, minSize=(24, 24)))
+                or len(side.detectMultiScale(g, 1.1, 4, minSize=(24, 24)))
+                or len(side.detectMultiScale(cv2.flip(g, 1), 1.1, 4, minSize=(24, 24))))
+        seen.append(bool(face) or len(hog.detectMultiScale(frame, winStride=(8, 8), scale=1.05)[0]) > 0)
+    step = 1000 // PRESENCE_FPS
+    spans, run = [], None
+    for n, present in enumerate([*seen, True]):
+        if not present and run is None:
+            run = n
+        elif present and run is not None:
+            if (n - run) * step >= min_ms:
+                spans.append((start_ms + run * step, start_ms + n * step))
+            run = None
+    return spans
 
 
 # ---- catalog and library ------------------------------------------------------------------------
@@ -128,8 +387,17 @@ SHOT_MAP = {"full_body": "look_full", "lower_body": "detail_fit", "upper_body": 
 
 
 def _same_color(a: str, b: str) -> bool:
-    norm = lambda s: s.replace("炭", "碳").replace("色", "")  # noqa: E731  炭灰色 (folder) = 碳灰 (sheet)
-    return norm(a) == norm(b)
+    """The same colour under two names: equal once 色 and 炭/碳 are set aside, or one name is a more
+    specific version of the other (浅灰绿 is a 绿, 炭灰 a 灰). Exact names only made every clip of a
+    product unfindable when its sheet's colour was reworded (浅灰绿色 → 绿色, 2026-11-28). 浅蓝 and 深蓝
+    stay apart: neither name contains the other."""
+    def norm(s):
+        return (s or "").replace("炭", "碳").replace("色", "").strip()
+
+    x, y = norm(a), norm(b)
+    if not x or not y:
+        return False
+    return x == y or (x.endswith(y) if len(x) > len(y) else y.endswith(x))
 
 
 @dataclass
@@ -190,9 +458,12 @@ class PilotLibrary:
 
 
 class NoCases:
-    """The case library isn't wired yet (open question for the architect: what to store, how to query)."""
+    """No case library: without the database, or before the reference libraries are imported."""
 
     def similar(self, category, price, focus=(), hook_style="any", k=3):
+        return []
+
+    def hooks(self, category, query, hook_style="any", k=5):
         return []
 
 
@@ -269,10 +540,33 @@ def _finite(value) -> bool:
 
 def _loudness(path: Path, af: str) -> dict | None:
     """Run ffmpeg's loudnorm in measuring mode over `path`; return its JSON stats (input_i, …)."""
-    r = subprocess.run([common.ffmpeg_bin(), "-hide_banner", "-nostats", "-i", str(path), "-af", af, "-f", "null", "-"],
+    r = subprocess.run([common.ffmpeg_bin(), "-hide_banner", "-nostats", "-i", str(path), "-vn", "-af", af,
+                        "-f", "null", "-"],  # audio only: decoding the video too took twice as long
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", r.stderr, re.S)
     return json.loads(m.group(0)) if m else None
+
+
+def _gate_voice(src: Path, dst: Path) -> bool:
+    """Write `src`'s sound to `dst` (48 kHz stereo WAV) silent in every pause of the voice
+    (clipflow/audio_cut.py gate). False, and nothing written, if the voice model can't run."""
+    import numpy as np
+
+    from ..audio_cut import gate
+
+    def pcm(rate: int, ch: int) -> np.ndarray:
+        raw = subprocess.run([common.ffmpeg_bin(), "-loglevel", "error", "-i", str(src), "-vn", "-ac", str(ch),
+                              "-ar", str(rate), "-f", "f32le", "-"], capture_output=True, check=True).stdout
+        return np.frombuffer(raw, np.float32)
+
+    voice = _voice(pcm(16000, 1))
+    if voice is None:
+        return False
+    stereo = pcm(48000, 2).reshape(-1, 2)
+    out = stereo * gate(voice, len(stereo), 48000)[:, None]
+    subprocess.run([common.ffmpeg_bin(), "-loglevel", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "2",
+                    "-i", "-", "-c:a", "pcm_s16le", str(dst)], input=out.astype(np.float32).tobytes(), check=True)
+    return True
 
 
 def _wrap(text: str, width: int = 14) -> str:
@@ -292,19 +586,26 @@ def _wrap(text: str, width: int = 14) -> str:
 class PilotRenderer:
     out_root: Path = ROOT / "renders"
     cache: Path = ROOT / "pilot" / "work" / "parts"
+    parallel_parts: int = 8  # shots encoded at once
 
     def _part(self, item, audio, enc) -> tuple[Path, bool]:
         """One shot as a 1080x1920/30fps clip with its audio. Cached by content → partial re-render."""
         key = hashlib.sha256(json.dumps([item.model_dump(exclude={"at_ms"}),
                                          audio.model_dump(exclude={"at_ms"}) if audio else None],
                                         sort_keys=True).encode()).hexdigest()[:16]
-        out = self.cache / f"{key}.mp4"
+        # .mov with PCM audio: exact to the sample. AAC parts each carried ~35 ms of encoder padding,
+        # and joining them without re-encoding added it up: on a 6-shot video the voice ended 0.2 s
+        # behind the picture (2026-11-28). The final pass encodes AAC once, for the whole video.
+        out = self.cache / f"{key}.mov"
         if out.exists():
             if _playable(out):
                 return out, True
             out.unlink(missing_ok=True)  # damaged: render it again
         out.parent.mkdir(parents=True, exist_ok=True)
-        dur = (item.out_ms - item.in_ms) / 1000
+        # a whole number of frames, and the sound cut to exactly that length: a shot's picture is
+        # otherwise rounded up to the next frame, and over many shots it ran ahead of the sound
+        frames = max(1, round((item.out_ms - item.in_ms) * FPS / 1000))
+        dur = frames / FPS
         cmd = [common.ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y"]
         if item.asset_id == "placeholder:missing":
             cmd += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", f"color=c=gray:s={W}x{H}:r={FPS}"]
@@ -317,32 +618,139 @@ class PilotRenderer:
         vf = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS},"
               f"format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration={dur:.3f}[v]")  # hold the last frame
               # if the footage is shorter than the shot (a voice line longer than the clip)
-        af = f"[1:a]afade=t=in:d=0.04,afade=t=out:st={max(0.0, dur - 0.06):.3f}:d=0.06,aresample=48000,apad[a]"
+        # short fade in, longer fade out: the last syllable decays instead of stopping dead
+        # short fades: the cuts are on the voice's real onset and decay now (clipflow/audio_cut.py); a
+        # 150 ms fade-out over a syllable still sounding was heard as the last sound being cut off
+        fades = (["afade=t=in:d=0.03"] if not audio or audio.fade_in else []) + (
+            [f"afade=t=out:st={max(0.0, dur - 0.08):.3f}:d=0.08"] if not audio or audio.fade_out else [])
+        af = "[1:a]" + "".join(f"{f}," for f in fades) + "aresample=48000,apad[a]"
         with _writing(out) as tmp:
-            _run(cmd + ["-filter_complex", f"{vf};{af}", "-map", "[v]", "-map", "[a]", "-t", f"{dur:.3f}", *enc,
-                        "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", str(tmp)])
+            _run(cmd + ["-filter_complex", f"{vf};{af}", "-map", "[v]", "-map", "[a]",
+                        "-frames:v", str(frames), "-t", f"{dur:.6f}", *enc,
+                        "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", str(tmp)])
         return out, False
+
+    def _finished_part(self, item, frames: int, enc) -> tuple[Path, bool]:
+        """One picture with the house finish, without sound. Cached by content like `_part`."""
+        from .finish_render import finished_frames
+
+        key = hashlib.sha256(json.dumps(["finish-1", frames, item.model_dump(exclude={"at_ms", "shot_seq", "out_ms"})],
+                                        sort_keys=True).encode()).hexdigest()[:16]
+        out = self.cache / f"f{key}.mp4"
+        if out.exists():
+            if _playable(out):
+                return out, True
+            out.unlink(missing_ok=True)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with _writing(out) as tmp:
+            if item.asset_id == "placeholder:missing":
+                _run([common.ffmpeg_bin(), "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                      f"color=c=gray:s={W}x{H}:r={FPS}", "-frames:v", str(frames), *enc, "-pix_fmt", "yuv420p", tmp])
+            else:
+                p = subprocess.Popen([common.ffmpeg_bin(), "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt",
+                                      "bgr24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-vf",
+                                      "scale=out_color_matrix=bt709:out_range=tv", *enc, "-pix_fmt", "yuv420p",
+                                      "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                                      str(tmp)], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    for im in finished_frames(item, path_of(item.asset_id), common.ffmpeg_bin(),
+                                              common.ffmpeg_bin("ffprobe"), frames, W, H, FPS):
+                        p.stdin.write(im.tobytes())
+                    p.stdin.close()
+                    err = p.stderr.read().decode("utf-8", "replace")
+                    if p.wait():
+                        raise RuntimeError(f"ffmpeg failed ({p.returncode}): {err[-800:]}")
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+        return out, False
+
+    def _render_finished(self, timeline: Timeline) -> RenderResult:
+        """The house style (clipflow/finish.py): pictures frame by frame, one clean voice track, text."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        import numpy as np
+
+        from .finish_render import SR, ass, voice_track
+
+        if self.cache.exists():
+            _sweep(self.cache)
+        # frames by where a picture starts and ends on the timeline, so rounding never adds up
+        ends = [*[v.at_ms for v in timeline.video[1:]], max(v.at_ms + v.out_ms - v.in_ms for v in timeline.video)]
+        counts = [max(1, round(e * FPS / 1000) - round(v.at_ms * FPS / 1000))
+                  for v, e in zip(timeline.video, ends, strict=True)]
+        enc = common.video_encoder_args()
+        with ThreadPoolExecutor(max_workers=self.parallel_parts) as pool:
+            sound = pool.submit(voice_track, timeline.audio, timeline.duration_ms, common.ffmpeg_bin(), path_of, _voice)
+            done = list(pool.map(lambda x: self._finished_part(x[0], x[1], enc),
+                                 zip(timeline.video, counts, strict=True)))
+            voice = sound.result()
+        out_dir = self.out_root / timeline.run_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        final = out_dir / f"final_v{timeline.version}.mp4"
+        total, fade = timeline.duration_ms / 1000, timeline.fade_out_ms / 1000
+        hold = max(0.0, total - sum(counts) / FPS)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "list.txt").write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p, _ in done),
+                                             encoding="utf-8")
+            (folder / "captions.ass").write_text(ass(timeline), encoding="utf-8")
+            subprocess.run([common.ffmpeg_bin(), "-loglevel", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "1",
+                            "-i", "-", "-af", "acompressor=threshold=-20dB:ratio=2.5:attack=6:release=120:makeup=1.5",
+                            "-c:a", "pcm_s16le", str(folder / "voice.wav")],
+                           input=voice.astype(np.float32).tobytes(), check=True)
+            af = f"loudnorm=I={timeline.canvas.lufs:g}:TP=-1.5:LRA=7"
+            m = _loudness(folder / "voice.wav", f"{af}:print_format=json")
+            if m and all(_finite(m.get(k)) for k in ("input_i", "input_tp", "input_lra", "input_thresh")):
+                af += (f":measured_I={m['input_i']}:measured_TP={m['input_tp']}:measured_LRA={m['input_lra']}"
+                       f":measured_thresh={m['input_thresh']}:offset={m['target_offset']}")
+            # loudnorm lands up to 1 LU low where it limits peaks: the rest by plain gain, peaks held
+            _run([common.ffmpeg_bin(), "-loglevel", "error", "-y", "-i", folder / "voice.wav", "-af", af, "-ar", "48000",
+                  "-c:a", "pcm_s16le", folder / "level.wav"])
+            m = _loudness(folder / "level.wav", "loudnorm=I=-12:TP=-1.5:LRA=7:print_format=json")
+            gain = timeline.canvas.lufs - float(m["input_i"]) if m and _finite(m.get("input_i")) else 0.0
+            af = f"volume={max(-3.0, min(3.0, gain)):.2f}dB,alimiter=limit=0.82:level=false"
+            vf = f"tpad=stop_mode=clone:stop_duration={hold:.3f},subtitles=captions.ass"
+            if fade:
+                vf += f",fade=t=out:st={total - fade:.3f}:d={fade:.3f}"
+                af += f",afade=t=out:st={total - fade:.3f}:d={fade:.3f}"
+            _sweep(out_dir)
+            with _writing(final) as part:
+                _run([common.ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
+                      "-i", "list.txt", "-i", "level.wav", "-map", "0:v", "-map", "1:a", "-vf", vf + ",format=yuv420p",
+                      "-r", str(FPS), *enc, "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                      "-af", af, "-ar", "48000", "-ac", "2", "-c:a", "aac", "-b:a", "192k", "-t", f"{total:.3f}",
+                      "-movflags", "+faststart", str(part.resolve())], cwd=tmp)
+        path = final.relative_to(ROOT) if final.is_relative_to(ROOT) else final
+        return RenderResult(run_id=timeline.run_id, timeline_version=timeline.version,
+                            path=str(path).replace("\\", "/"),
+                            reused_shots=[v.shot_seq for v, (_, hit) in zip(timeline.video, done, strict=True) if hit])
 
     def render(self, timeline: Timeline, previous: RenderResult | None = None) -> RenderResult:
         import cues as cuelib
+
+        if timeline.finished:
+            return self._render_finished(timeline)
 
         enc = common.video_encoder_args()
         if self.cache.exists():
             _sweep(self.cache)
         audio_at = {a.at_ms: a for a in timeline.audio}
-        parts, reused = [], []
-        for item in timeline.video:
-            part, hit = self._part(item, audio_at.get(item.at_ms), enc)
-            parts.append(part)
-            if hit:
-                reused.append(item.shot_seq)
+        # the shots are independent: encode them side by side (NVENC takes several sessions at once)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=self.parallel_parts) as pool:
+            done = list(pool.map(lambda item: self._part(item, audio_at.get(item.at_ms), enc), timeline.video))
+        parts = [part for part, _ in done]
+        reused = [item.shot_seq for item, (_, hit) in zip(timeline.video, done, strict=True) if hit]
         out_dir = self.out_root / timeline.run_id
         out_dir.mkdir(parents=True, exist_ok=True)
         final = out_dir / f"final_v{timeline.version}.mp4"
         with tempfile.TemporaryDirectory() as tmp:
             listing = Path(tmp) / "list.txt"
             listing.write_text("".join(f"file '{p.as_posix()}'\n" for p in parts), encoding="utf-8")
-            cut = Path(tmp) / "cut.mp4"
+            cut = Path(tmp) / "cut.mov"
             _run([common.ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
                   "-i", listing, "-c", "copy", cut])
             cue_list = [{"start": c.start_ms / 1000, "end": c.end_ms / 1000, "text": _wrap(c.text),
@@ -355,19 +763,28 @@ class PilotRenderer:
             video_end = max(v.at_ms + (v.out_ms - v.in_ms) for v in timeline.video)
             hold = max(0, timeline.duration_ms - video_end) / 1000
             vf = f"tpad=stop_mode=clone:stop_duration={hold},subtitles=captions.ass"
+            total = timeline.duration_ms / 1000
+            fade = timeline.fade_out_ms / 1000
+            if fade:  # end softly instead of cutting off mid-gesture
+                vf += f",fade=t=out:st={total - fade:.3f}:d={fade:.3f}"
+            sound = cut
+            if timeline.canvas.voice_gate and _gate_voice(cut, Path(tmp) / "voice.wav"):
+                sound = Path(tmp) / "voice.wav"
             # Two-pass loudness: measure the padded audio first, then apply the exact correction.
             # One pass guesses on the fly and lands ±1–2 LU off on short clips (−15.2 on a 15 s clip).
-            target = "I=-14:TP=-1.5:LRA=11"
-            m = _loudness(Path(tmp) / "cut.mp4", f"apad=pad_dur={hold},loudnorm={target}:print_format=json")
+            target = f"I={timeline.canvas.lufs:g}:TP=-1.5:LRA=11"
+            m = _loudness(sound, f"apad=pad_dur={hold},loudnorm={target}:print_format=json")
             af = f"apad=pad_dur={hold},loudnorm={target}"
+            tail = f",afade=t=out:st={total - fade:.3f}:d={fade:.3f}" if fade else ""
             if m and all(_finite(m.get(k)) for k in ("input_i", "input_tp", "input_lra", "input_thresh")):
                 # silence measures as -inf, which loudnorm refuses as an input: then one pass
                 af += (f":measured_I={m['input_i']}:measured_TP={m['input_tp']}:measured_LRA={m['input_lra']}"
                        f":measured_thresh={m['input_thresh']}:offset={m['target_offset']}:linear=true")
+            af += tail
             _sweep(out_dir)
             with _writing(final) as part:
-                _run([common.ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", "-i", "cut.mp4", "-vf", vf,
-                      *enc, "-af", af, "-ar", "48000", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+                _run([common.ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", "-i", "cut.mov",
+                      "-i", sound.name, "-map", "0:v", "-map", "1:a", "-vf", vf, *enc, "-af", af, "-ar", "48000", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
                       str(part.resolve())], cwd=tmp)
         path = final.relative_to(ROOT) if final.is_relative_to(ROOT) else final
         return RenderResult(run_id=timeline.run_id, timeline_version=timeline.version,
@@ -379,9 +796,15 @@ class PilotRenderer:
         v = next(s for s in info["streams"] if s["codec_type"] == "video")
         num, den = (int(x) for x in v["r_frame_rate"].split("/"))
         stats = _loudness(p, "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json") or {}
+        r = subprocess.run([common.ffmpeg_bin(), "-hide_banner", "-nostats", "-i", str(p), "-an", "-vf",
+                            "scale=270:480,freezedetect=n=-60dB:d=0.5,blackdetect=d=0.2:pix_th=0.06", "-f", "null", "-"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        still = re.findall(r"(?:freeze_start|black_start):\s*([\d.]+)", r.stderr)
+        length = float(info["format"]["duration"])
+        frozen = [_ms(t) for t in still if float(t) < length - 0.6]  # the fade at the very end is black on purpose
         return Measured(duration_ms=_ms(info["format"]["duration"]), fps=num / den, width=v["width"],
                         height=v["height"], lufs=float(stats["input_i"]) if "input_i" in stats else None,
-                        peak_db=float(stats["input_tp"]) if "input_tp" in stats else None)
+                        peak_db=float(stats["input_tp"]) if "input_tp" in stats else None, frozen_ms=frozen)
 
 
 @dataclass

@@ -11,8 +11,16 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from ..contracts import FrameTag, Line, Ms, Product, Quote, QuoteList, ScriptInput, ScriptLine, ScriptLines
+from ..rules import PRICE, order_talk
 from .base import Agent
 from .locate import line_text
+
+
+def jumps(out) -> int:
+    """How many times the quotes jump in the source: a quote that starts right after the previous one
+    ends (the next clause number) runs on from it and isn't a jump."""
+    qs = out.quotes
+    return sum(1 for a, b in zip(qs, qs[1:]) if b.line_ids[0] != a.line_ids[-1] + 1)
 
 
 class QuoteRules(BaseModel):
@@ -26,15 +34,34 @@ class QuoteRules(BaseModel):
     claim_terms: list[str] = []
     # From the real runs: half-second fragments, one point said three times, live-room lines.
     min_quote_ms: Ms = 1200  # shorter pieces sound cut off
-    opening_hedges: list[str] = []  # words that undercut the hook (只是说, 但是, …)
-    max_quote_ms: Ms = 8000  # longer stretches ramble and repeat themselves
-    max_quotes: int = 8
+    min_ending_ms: Ms = 2500  # a closing line shorter than this ends the video abruptly
+    # the hook: a 7 s opening that never got to its point lost the viewer (2026-11-28). The prompt asks for
+    # about 6 s; the check allows half a second more, so a 6.1 s hook isn't worth a 30 s retry
+    max_opening_ms: Ms = 6500
+    opening_hedges: list[str] = []  # words that undercut the hook (只是说, 但是, …); no line may start with one
+    undercuts: list[str] = []  # complaints (有点紧 …) that no line may contain
+    max_quote_ms: Ms = 12000  # longer stretches ramble (repeats are caught on their own)
+    max_quotes: int = 6
     deictic: list[str] = []  # 你看 / 看见了吗: only where the picture shows the item
     max_support: int = 2  # SOP 2.2.2: one main selling point and at most two supporting ones
     max_per_point: int = 2  # the same point at most twice
     live_room_phrases: list[str] = []  # lines that only make sense inside the live room
     # the anchor's own numbering (这是第一点): cut out of its list, it points at a list the viewer never hears
     list_markers: list[str] = []
+    # auto_review's must-fix word rules, checked here too: a banned word found only after the
+    # storyboard cost a whole rework (pick + storyboard + footage match, ~85 s; 2026-11-28)
+    banned_words: list[str] = []
+    banned_word_exceptions: list[str] = []
+    order_talk: list[str] = []
+
+
+class RefHook(BaseModel):
+    """An opening of a top video in the same category (the knowledge base): a style reference."""
+
+    case_id: str
+    hook_type: str = ""
+    text: str
+    gmv: float | None = None
 
 
 class SelectInput(BaseModel):
@@ -43,7 +70,15 @@ class SelectInput(BaseModel):
     clauses: list[Line]  # word-level clauses inside the located blocks
     tags: list[FrameTag] = []  # what the picture shows around each clause
     rules: QuoteRules
+    reference_hooks: list[RefHook] = []  # retrieved: how the category's best sellers open
     rework_notes: list[str] = []  # auto_review findings when this is a rework
+    # clause number → why the compliance review would send it back (screened ahead of time,
+    # clipflow/screening.py): picking around these saves a whole second pick
+    risky: dict[int, str] = {}
+    # clauses with a pause after / before them (the knowledge base's voice model): a quote cut out there
+    # starts and ends cleanly; elsewhere she runs straight on and the cut is heard (2026-11-28 review)
+    pause_after: list[int] = []
+    pause_before: list[int] = []
 
 
 class PickedQuote(BaseModel):
@@ -58,7 +93,31 @@ class PickedQuote(BaseModel):
 class SelectAnswer(BaseModel):
     """The clauses to use, in the order they should play."""
 
+    # the model adds up the seconds of its own pick before answering: first attempts used to hand in
+    # one 6 s quote, then three, and reach 30 s only on the third call (2026-11-28)
+    total_seconds: float = 0.0
     quotes: list[PickedQuote] = Field(min_length=1)
+
+
+def clause_text(line) -> str:
+    """A clause as for 商品定位, plus its length in seconds: the model adds those up for the 30-45 s
+    target instead of subtracting clock times in its head (the most common reason a pick was
+    retried, 2026-11-28)."""
+    number, times, text = line_text(line).split("	", 2)
+    return f"{number}	{times}	{(line.end_ms - line.start_ms) / 1000:.1f}s	{text}"
+
+
+def picture_word(tags: list[FrameTag], line) -> str:
+    """What the picture shows while this clause is said, in one word for the picker: 清楚 / 部分 /
+    看不到 / 别的款, or 无 when no frame was tagged then."""
+    seen = [t for t in tags if line.start_ms - 1000 <= t.at_ms <= line.end_ms + 1000]
+    if not seen:
+        return "无"
+    if sum(t.same_item == "no" for t in seen) * 2 > len(seen):
+        return "别的款"
+    if any(t.product_visible == "clear" for t in seen):
+        return "清楚"
+    return "部分" if any(t.product_visible == "partial" for t in seen) else "看不到"
 
 
 def tag_text(t: FrameTag) -> str:
@@ -74,7 +133,20 @@ class SelectQuotesAgent(Agent[SelectInput, SelectAnswer]):
     input_model = SelectInput
     output_model = SelectAnswer
     tier = "creative"
-    text_fields = {"clauses": line_text, "tags": tag_text}
+    text_fields = {"clauses": clause_text}
+    # 452 frame tags were 21,800 characters of a 温润素言 pick, six times the anchor's words: the model now
+    # gets one word per clause (what the picture shows while it is said); code keeps the tags
+    hidden_fields = {"tags", "pause_after", "pause_before"}
+
+    def format_line(self, name, fmt, item, inp):
+        if name != "clauses":
+            return fmt(item)
+        number, times, seconds, text = fmt(item).split("\t", 3)
+        if item.i in inp.pause_before:
+            text = "‖" + text
+        if item.i in inp.pause_after:
+            text += "‖"
+        return f"{number}\t{times}\t{seconds}\t{picture_word(inp.tags, item)}\t{text}"
 
     def check(self, inp, out):
         """Integrity: the picked lines must exist, be consecutive and not be used twice."""
@@ -91,6 +163,21 @@ class SelectQuotesAgent(Agent[SelectInput, SelectAnswer]):
             used |= set(q.line_ids)
         return problems
 
+    # editorial preferences a reviewer can judge at a glance: a note, not another 20-45 s pick
+    # (2026-11-28: a third attempt only to merge 「蓝色衬肤」 and 「蓝色配搭」 into one point)
+    MINOR = ("中段讲了", "出现了", "没有停顿", "跳了")
+
+    def worth_a_retry(self, warnings):
+        return [w for w in warnings if not any(m in w for m in self.MINOR)]
+
+    def score(self, inp, out, warnings):
+        """Fewer broken rules first, then closer to the target length: of two picks that both miss
+        30 s, the 21 s one beats the 5 s one (2026-11-28: counting rules alone kept the 5 s pick)."""
+        total = sum(quote_ms(inp, q) for q in out.quotes)
+        lo, hi = inp.rules.target_ms
+        return (len(self.worth_a_retry(warnings)), max(0, lo - total) + max(0, total - hi), len(warnings),
+                jumps(out))
+
     def quality(self, inp, out):
         """Editing rules. Unverified claims and prices are also hard-blocked later by auto_review."""
         r, p = inp.rules, inp.product
@@ -103,15 +190,30 @@ class SelectQuotesAgent(Agent[SelectInput, SelectAnswer]):
             for t in r.claim_terms:
                 if t in text and t not in p.verified_claims:
                     problems.append(f"第 {q.seq} 段说了未核实的材质/工艺「{t}」")
+            if q is not out.quotes[0] and (h := next((h for h in r.opening_hedges if text.startswith(h)), None)):
+                problems.append(f"第 {q.seq} 段以「{h}」开头，是在削弱卖点：换一句")
+            if u := next((u for u in r.undercuts if u in text), None):
+                problems.append(f"第 {q.seq} 段说了「{u}」，是在说商品的缺点：换一句")
             if q is not out.quotes[0] and any(text.startswith(c) for c in r.opening_connectives):
                 problems.append(f"第 {q.seq} 段以「{text[:2]}」开头，剪出来像从半句开始：从前一句开始选，或换一句")
             for w in r.live_room_phrases:
                 if w in text:
                     problems.append(f"第 {q.seq} 段「{w}」只在直播间里成立，短视频观众听不懂，换一句")
+            if w := order_talk(text, r.order_talk):
+                problems.append(f"第 {q.seq} 段含尺码/下单话术「{w}」，和商品好在哪无关：换一句")
             for w in r.list_markers:
                 if w in text:
                     problems.append(f"第 {q.seq} 段带着主播的编号「{w}」，剪出来观众听不到前后几点："
                                     "选到编号之前为止，或换一句")
+            if flagged := sorted({inp.risky[i] for i in q.line_ids if i in inp.risky}):
+                problems.append(f"第 {q.seq} 段有审核会打回的句子（{'、'.join(flagged)}，见 risky）：换一句")
+            checked = text
+            for ok in r.banned_word_exceptions:
+                checked = checked.replace(ok, "")
+            if w := next((w for w in r.banned_words if w in checked), None):
+                problems.append(f"第 {q.seq} 段含极限词「{w}」（广告法禁用），换一句")
+            if PRICE.search(text) and not p.price_verified:
+                problems.append(f"第 {q.seq} 段说了价格，但价格尚未核实，不能出现在成片里：换一句")
             if (ms := quote_ms(inp, q)) < r.min_quote_ms:
                 problems.append(f"第 {q.seq} 段只有 {ms / 1000:.1f} 秒，太碎；至少 {r.min_quote_ms / 1000:.1f} 秒，"
                                 "可以连同前后句一起选")
@@ -132,6 +234,21 @@ class SelectQuotesAgent(Agent[SelectInput, SelectAnswer]):
             if (n := middle.count(point)) > r.max_per_point:
                 problems.append(f"卖点「{point}」出现了 {n} 段，最多 {r.max_per_point} 段，只留讲得最好的")
         first = out.quotes[0]
+        if (ms := quote_ms(inp, out.quotes[-1])) < r.min_ending_ms:
+            problems.append(f"结尾只有 {ms / 1000:.1f} 秒，结束得太突然：结尾至少 {r.min_ending_ms / 1000:.1f} 秒，"
+                            "选一句完整的购买理由（可以连同前后句一起选）")
+        if inp.pause_after or inp.pause_before:  # only where the pauses are known
+            for q in out.quotes:
+                if q.line_ids[-1] not in inp.pause_after:
+                    problems.append(f"第 {q.seq} 段结尾没有停顿（连着下一句）：剪出来会突然断开，尽量在 ‖ 处结尾")
+                if q.line_ids[0] not in inp.pause_before:
+                    problems.append(f"第 {q.seq} 段开头没有停顿（连着上一句）：会带进上一句的尾音，尽量从 ‖ 处开始")
+        if (n := jumps(out)) > 2:
+            problems.append(f"在直播里来回跳了 {n} 次，听起来像拼接：相邻的句子并成一段，或让下一段紧接上一段")
+        if (ms := quote_ms(inp, first)) > r.max_opening_ms:
+            problems.append(f"开头一段长达 {ms / 1000:.1f} 秒，最多 {r.max_opening_ms / 1000:.0f} 秒："
+                            "开头要一句话抓住人，"
+                            "只选到卖点那一句为止，或换一句短的")
         if first.role != "opening" or out.quotes[-1].role != "ending":
             problems.append("第一段必须是 opening，最后一段必须是 ending")
         opening = quote_text(inp, first)
@@ -139,6 +256,10 @@ class SelectQuotesAgent(Agent[SelectInput, SelectAnswer]):
             problems.append("第一句以连接词开头，单独听不懂")
         if hedge := next((h for h in r.opening_hedges if h in opening), None):
             problems.append(f"开头里的「{hedge}」削弱了卖点：开头只选到卖点为止（去掉后面的句子编号），或换一句")
+        if promise := unfinished_promise(opening):
+            problems.append(f"开头预告了「{promise}」却没有在开头里讲完，观众等不到下文："
+                            "开头换成一句直接说出商品最特别的卖点或效果的话（如“黄黑皮穿这个颜色很显白”），"
+                            "不要用预告、列举的开场")
         if r.hook_keywords and not any(k in opening for k in r.hook_keywords):
             problems.append(f"第一句必须说到 {r.hook_keywords} 之一")
         total = sum(quote_ms(inp, q) for q in out.quotes)
@@ -146,6 +267,23 @@ class SelectQuotesAgent(Agent[SelectInput, SelectAnswer]):
         if not lo <= total <= hi:
             problems.append(f"总时长 {total / 1000:.1f} 秒，要求 {lo / 1000:.0f}–{hi / 1000:.0f} 秒")
         return problems
+
+
+# An opening that announces a list (「这个大衣有两个…穿法，一种是…」) and is cut before the list is over
+# leaves the viewer waiting for the rest (2026-11-28 review). It may only stay if the opening itself
+# gets to the next item.
+PROMISE = re.compile(r"(?:[两二三四五几]|好几)(?:个|种|款|招|套|点|大)[^，,。！？]{0,8}?"
+                     r"(?:穿法|搭法|方法|办法|理由|优点|好处|卖点|亮点|特点|颜色|穿搭|搭配)"
+                     r"|一种是|第一(?:个|种|点|是)")
+GOES_ON = re.compile(r"另一种|另外一种|还有一种|第二|其次|再一个|另一个|另外一个")
+
+
+def unfinished_promise(opening: str) -> str | None:
+    """The announcing words, when the opening announces several things and doesn't get past the first."""
+    m = PROMISE.search(opening)
+    if m and not GOES_ON.search(opening[m.end():]):
+        return m.group(0)
+    return None
 
 
 def quote_text(inp: SelectInput, q: PickedQuote) -> str:

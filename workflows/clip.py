@@ -18,6 +18,7 @@ Clipflow LangGraph engine. Clipflow itself is unchanged.
   A run Clipflow itself ended as `failed` (QC that kept failing) fails the task, with the reason.
 """
 import json
+import threading
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Literal
@@ -89,6 +90,7 @@ class ClipWorkflow:
     version = 1
     input_model = ClipInput
     timeout_s = 3600.0  # one advance() runs to the next pause: a cold plan stage takes ~6 min
+    retry_lost = 1  # lost with its worker (restart, crash): retried once, carrying on from its checkpoint
 
     @staticmethod
     def title(inp: dict) -> str:
@@ -98,11 +100,16 @@ class ClipWorkflow:
         """`app` and `engine_ctx` are built on first use from .env (Postgres checkpoints, the real
         workers), so the API can load this class for its input model without starting any engine."""
         self._app, self._ctx, self._stack = app, engine_ctx, None
+        self._lock = threading.Lock()  # the warm-up thread and the first task may both build it
         if root is None:
             from clipflow.settings import ROOT as root
         self.root = Path(root)
 
     def _engine(self):
+        with self._lock:
+            return self._build_engine()
+
+    def _build_engine(self):
         if self._app is None:
             from clipflow.graph.build import compile_app
             from clipflow.run import real_context
@@ -118,9 +125,32 @@ class ClipWorkflow:
             self._ctx = real_context(settings)
         return self._app, self._ctx
 
+    def warm(self) -> None:
+        """Called by the worker when it starts: build the engine and load the models now, so the
+        first task doesn't wait for them (the embedding model alone took up to 100 s)."""
+        from clipflow.run import warm_up
+
+        warm_up(self._engine()[1])
+
     # ---- run ------------------------------------------------------------------------------------
 
     def advance(self, task, command, ctx) -> Finished | Waiting:
+        from clipflow.workers import pilot
+
+        pilot.common.STOP.check = ctx.check  # child processes (Whisper) stop with the task
+        try:
+            return self._advance(task, command, ctx)
+        except Exception as e:
+            from clipflow.llm.models import relay_trouble
+            from foundation.contracts import Deferred
+
+            if trouble := relay_trouble(e):  # the relay, not the task: try again later instead of failing
+                raise Deferred(*trouble) from e
+            raise
+        finally:
+            pilot.common.STOP.check = None
+
+    def _advance(self, task, command, ctx) -> Finished | Waiting:
         app, engine_ctx = self._engine()
         cfg = {"configurable": {"thread_id": task.engine_ref.get("thread_id", task.id)}, "recursion_limit": 80}
         snap = app.get_state(cfg)

@@ -102,11 +102,14 @@ class Ops:
         with self.pool.connection() as conn:
             queues = {r["workflow_type"]: r for r in conn.execute(
                 """SELECT workflow_type,
-                          count(*) FILTER (WHERE status = 'pending') AS pending,
+                          count(*) FILTER (WHERE status = 'pending' AND not_before <= now()) AS pending,
+                          count(*) FILTER (WHERE status = 'pending' AND not_before > now()) AS deferred,
                           count(*) FILTER (WHERE status = 'running') AS running,
                           count(*) FILTER (WHERE status = 'waiting') AS waiting,
-                          extract(epoch FROM now() - min(created_at) FILTER (WHERE status = 'pending'))
-                              AS oldest_pending_s,
+                          -- how long the longest-waiting ready task has been ready: a deferred task
+                          -- (waiting on purpose, e.g. for relay credit) is not "stuck in the queue"
+                          extract(epoch FROM now() - min(greatest(created_at, not_before))
+                                  FILTER (WHERE status = 'pending' AND not_before <= now())) AS oldest_pending_s,
                           count(*) FILTER (WHERE status = 'failed' AND finished_at > now() - interval '24 hours')
                               AS failed_24h
                    FROM tasks GROUP BY workflow_type""").fetchall()}
@@ -122,7 +125,8 @@ class Ops:
         for t in sorted(set(types) | set(queues)):
             q = queues.get(t, {})
             serving = [w["name"] for w in alive if t in w["types"]]
-            row = {"type": t, "pending": q.get("pending", 0), "running": q.get("running", 0),
+            row = {"type": t, "pending": q.get("pending", 0), "deferred": q.get("deferred", 0),
+                   "running": q.get("running", 0),
                    "waiting": q.get("waiting", 0), "failed_24h": q.get("failed_24h", 0),
                    "oldest_pending_s": round(q["oldest_pending_s"]) if q.get("oldest_pending_s") else None,
                    "workers": serving, "registered": t in types}

@@ -1,7 +1,7 @@
 r"""Platform HTTP API, phase 1 (design §10). Tasks run in worker processes, never here: restarting
 the API doesn't touch a running task.
 
-    .\.venv\Scripts\python.exe -m foundation.api          # http://127.0.0.1:8100/docs
+    .\.venv\Scripts\python.exe -m foundation.api          # http://127.0.0.1:1118/docs
 
 A waiting task shows its open question in `waiting_for`; answer it with
 `POST /tasks/{id}/decisions {waitpoint_id, body}`. Answering an old question gives 409 with what is

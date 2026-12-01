@@ -29,6 +29,9 @@ class Quote(Part):
 class QuoteList(Contract):
     product: str
     quotes: list[Quote] = Field(min_length=1)
+    title: str = ""  # on screen over the opening (旁白打磨)
+    title_style: str = ""
+    polished: bool = False  # 旁白打磨 went over these quotes
 
 
 # ---- material mode: the script, split into lines ----------------------------------------------
@@ -69,6 +72,7 @@ class ClipRef(Part):
     asset_id: str
     in_ms: Ms
     out_ms: Ms
+    room_ms: Ms = 0  # usable footage after out_ms (so the picture can be played slightly faster)
 
 
 class Speech(ClipRef):
@@ -86,9 +90,19 @@ class Shot(Part):
     source_line_ids: list[int] = []  # slice mode: where the words come from
     source_asset_id: str | None = None
     caption: str  # the words shown; build_timeline splits them into on-screen captions (rules.caption_cue_chars)
+    caption_cues: list[str] = []  # the caption's on-screen pieces (字幕校对); used while they still spell it
+    # how the line sounded when it was listened to as cut (clipflow/edges.py); "" = not listened to
+    heard: Literal["", "ok", "fixed", "unsure", "bad", "failed"] = ""
+    heard_note: str = ""
+    cues_by: Literal["", "model", "code"] = ""  # who broke the caption into phrases (code: only when the model failed)
+    cue_at: list[Ms] = []  # when each of caption_cues starts, from the start of the speech (match_assets)
     text_effect: str = ""
     duration_ms: Ms
     clip: ClipRef | None = None  # the picture; filled by match_assets
+    # more pictures after `clip`, in order, under the same words: a long line covered by several short
+    # cutaways (the anchor full-length in the coat is never on screen for 7 s in one go); a line split
+    # into 1-3 s beats has one picture per beat (match_assets, beat_pictures)
+    cutaways: list[ClipRef] = Field(default=[], max_length=12)
     speech: Speech | None = None  # the words' audio; kept when a product shot covers the picture
     alternates: list[ClipRef] = Field(default=[], max_length=3)
     transition: Literal["cut", "fade"] = "cut"
@@ -113,6 +127,8 @@ class Plan(Contract):
     product: str
     target_ms: tuple[Ms, Ms]
     shots: list[Shot] = Field(min_length=1)
+    title: str = ""  # on screen over the opening
+    polished: bool = True  # slice mode: 旁白打磨 went over the lines
     findings: list[Finding] = []
     risks: list[str] = []
     gaps: list[str] = []  # shots with no usable footage → a reshoot list

@@ -22,9 +22,36 @@ class ASR(Protocol):
         """Re-transcribe only these ranges with word timestamps and split into clauses."""
         ...
 
+    def speech_bounds(self, asset_id: str, first_start: int, last_end: int, prev_end: int | None,
+                      next_start: int | None) -> tuple[int, int]:
+        """(start, end) of a quote's sound, read from the audio: just before the voice's onset (never
+        into the previous words) and after the last syllable has died away (or, where the anchor runs
+        straight on, at the softest moment before the next words)."""
+        ...
+
+    def loudness(self, asset_id: str, start_ms: int, end_ms: int) -> float | None:
+        """RMS level of this stretch in dBFS; None when it can't be read."""
+        ...
+
+    def check_edges(self, jobs: list[dict]) -> list[dict]:
+        """Listen to each cut {asset, start, end, line} and say where it should start and end to sound like its
+        line: [{start, end, status, note}] (clipflow/edges.py)."""
+        ...
+
+    def quietest(self, asset_id: str, start_ms: int, end_ms: int) -> int:
+        """The quietest moment (10 ms resolution) of the audio in this window: where a cut sounds
+        natural. Word timestamps are off by tens of milliseconds; the audio is not."""
+        ...
+
 
 class FrameSampler(Protocol):
     def sample(self, asset_id: str, ranges: list[TimeRange], every_ms: int) -> list[Frame]: ...
+
+    def absent(self, asset_id: str, start_ms: int, end_ms: int, min_ms: int | None = None) -> list[tuple[int, int]]:
+        """Stretches of this window where nobody is in the picture (the anchor bent down out of
+        frame, walked off): [(start_ms, end_ms)], empty when someone is in view throughout. The
+        vision tags come every 2 s and miss a 2 s absence; this looks 4 times a second, no model."""
+        ...
 
 
 class TTS(Protocol):
@@ -81,5 +108,10 @@ class CaseLibrary(Protocol):
 
     def similar(self, category: str, price: float | None, focus: list[str] = (), hook_style: str = "any",
                 k: int = 3) -> list[dict]:
-        """Cases as {case_id, summary, hook_type}. Today: category + price + focus words + hook style."""
+        """Cases as {case_id, summary, hook_type}: the category's top videos closest to the focus points."""
+        ...
+
+    def hooks(self, category: str, query: str, hook_style: str = "any", k: int = 5) -> list[dict]:
+        """Openings of the category's top videos closest to `query`, as {case_id, hook_type, text, gmv},
+        best-selling first. Style references for picking an opening, never text to copy."""
         ...

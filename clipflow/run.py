@@ -34,7 +34,34 @@ def real_context(settings: Settings, store: str | None = None) -> RunContext:
     """The workers for this workstation: the LLM relay, the prototype's ASR/frames/render, Windows TTS."""
     return RunContext(store=FileStore(store or settings.artifacts_dir), models=RelayModels(settings), asr=PilotASR(),
                       frames=PilotFrames(), tts=WindowsTTS(), renderer=PilotRenderer(), library=library_for(settings),
-                      cases=NoCases(), catalog=YamlCatalog())
+                      cases=cases_for(settings), catalog=YamlCatalog())
+
+
+def warm_up(ctx: RunContext) -> None:
+    """Load what the first run would otherwise wait for: the embedding model (5-100 s, depending on
+    how busy the GPU is) and the prototype's modules. Best effort; call it in a background thread."""
+    for part in (ctx.cases, ctx.asr):
+        try:
+            getattr(part, "warm", lambda: None)()
+        except Exception as e:  # noqa: BLE001  the run loads it itself later
+            print(f"warm-up of {type(part).__name__} failed ({type(e).__name__}: {e})")
+
+
+def cases_for(settings: Settings):
+    """The knowledge base's reference libraries (clipflow/knowledge), once imported and indexed; without
+    them, none (the agents then work from the category rules alone)."""
+    if settings.database_url:
+        try:
+            from .knowledge import KnowledgeCases, open_knowledge
+
+            kb = open_knowledge(settings)
+            with kb.pool.connection() as conn:
+                if conn.execute("SELECT count(embedding) AS n FROM cases").fetchone()["n"]:
+                    return KnowledgeCases(kb)
+            print("knowledge base: no indexed cases yet (python -m clipflow.knowledge import / index)")
+        except Exception as e:  # noqa: BLE001
+            print(f"knowledge base not available ({type(e).__name__}: {e}); no reference cases")
+    return NoCases()
 
 
 def library_for(settings: Settings):
@@ -149,6 +176,9 @@ def main(argv=None) -> int:
 
     settings = Settings.load()
     ctx = real_context(settings, args.store)
+    import threading
+
+    threading.Thread(target=warm_up, args=(ctx,), name="warm-up", daemon=True).start()
     with open_checkpointer(reachable_db(settings)) as saver:
         app = compile_app(saver)
         thread = args.thread or f"run-{uuid.uuid4().hex[:8]}"

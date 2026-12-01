@@ -44,7 +44,13 @@ class RunState(TypedDict, total=False):
     blocks: str | None                # locate_product (look drops blocks of another item)
     clauses: str                      # refine_words
     frame_tags: str                   # look
+    replay_n: int                     # look: which of the request's replays is being used
+    next_replay: bool                 # look, select_quotes: this one gives too little, go on to the next
+    shows_product: bool               # look: this replay shows the product long enough
+    best_pick: dict | None            # select_quotes: the replay that gave the most so far
     quotes: str                       # select_quotes
+    quotes_vetted: str | None         # select_quotes   VettedQuotes: compliance findings on those lines
+    proofread: str | None             # select_quotes   Proofread: captions with recognition errors fixed
 
     # material front -----------------------------------------------
     script_lines: str                 # prepare_script

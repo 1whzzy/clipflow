@@ -50,15 +50,54 @@ rules:
   min_quote_ms: 1200       # shorter sounds cut off (the real runs had 0.6–1.0 s pieces; the best hook was 1.4 s)
   # Words that undercut the hook when they follow it (「…喇叭裤只是说我现在穿的这个码有点太小了」, twice).
   opening_hedges: [只是说, 但是, 不过, 就是有点, 可能会]
-  max_quote_ms: 8000       # longer rambles (a 13 s stretch repeating 「我正常穿的是M码」 twice)
-  max_quotes: 8
+  max_quote_ms: 12000      # longer rambles (a 13 s stretch repeating 「我正常穿的是M码」 twice; repeats are caught on their own)
+  max_quotes: 6            # fewer, longer stretches: the shop's own videos run as one piece (2026-11-30)
   max_per_point: 2         # the same selling point in at most two quotes
   # Lines that only make sense inside the live room; a short-video viewer can't act on them.
-  live_room_phrases: [上链接, 先上, 上车, 拍一号, 扣1, 扣个1, 扣一, 老客, 下一个, 下一款, 截图, 福袋, 点关注, 直播间, 倒计时, 秒杀, 再开, 加单, 库存]
+  # 2026-11-28 knowledge base review: live-room procedure that passed as usable narration
+  # (「也在弹幕上提醒我」「我先给你们开外套了」「晚一点给大家搭这一套」「我看一下有多少人」)
+  live_room_phrases: [上链接, 先上, 上车, 拍一号, 扣1, 扣个1, 扣一, 老客, 下一个, 下一款, 截图, 福袋, 点关注, 直播间, 倒计时, 秒杀,
+                      再开, 加单, 库存, 弹幕, 待会, 晚一点, 一会儿给, 给你们开, 给大家开, 先给你们, cue, 有多少人, 小黄车,
+                      购物车, 号链接, 改价, 上架, 刷新一下, 拍下, 主页]
   # The anchor's numbering. Cut out of the list, it points at points the viewer never hears
   # (2026-11-27: 「…它是发糯的这是第一点」).
+  # What the 画面理解 Agent may describe in a frame that makes a sentence voice only in the knowledge
+  # base, however well the product shows (2026-11-27: the anchor eating while the assistant held up the
+  # pants behind her).
+  # Said anywhere in a video, these undercut the product (2026-11-27: 「只是说我现在穿的这个码有点太小了，
+  # 对我有点紧」 was picked as proof). Lines that start with an opening_hedge are refused anywhere too.
+  # The name / colours / price card over the last shot looked pasted on (2026-11-27 review): off. The
+  # video ends on its last shot, fading out over the final half second instead of a frozen still.
+  # Breathing room around each quote (word timestamps end a little early; exact cuts sounded clipped).
+  cut_lead_ms: 120
+  cut_tail_ms: 350
+  # Size, weight and ordering talk: it says nothing about the product (2026-11-30 review: 平川漫叙).
+  order_talk: ['[SMLXsmlx]{1,3}\s*码', '[一二三四五六小中大均]码', 码数, 尺码, 卡码, '\d{2,3}\s*斤', 身高, 体重, 拍大, 拍小,
+               往小, 往大, 加单, 加搭, '号链接', 置顶, 链接, '来\s*\d{2,}', '\d{2,}\s*加', 开好, '下单(?!穿)']
+  chat_phrases: [哇好好看, 可以的可以的, 可以啊哦, 是吧, 对不对, 对吧来, 加好了, 加好喽, 你看一下我, 卖得, 自留, 我们店里, 公司同事, 同事很多, 我穿一下, 给你搭, 给你穿, 我给你, 给大家搭, 教给大家, 又给大家出]
+  # Subtitle credits Whisper makes up over music or silence (2026-11-30: picked as a whole video's hook).
+  invented_lines: [请不吝点赞, 明镜与点点, 点点栏目, 字幕志愿者, 字幕由, 字幕by, 中文字幕, 优优独播, 独播剧场, Television Series]
+  end_card: false
+  fade_out_ms: 500
+  undercuts: [起球, 怎么可能不, 有点太小, 有点紧, 有点小了, 有点透, 会起球, 不太显瘦, 有点短, 有点长了, 有点闷]
+  # ASR mishearings fixed in the captions (the anchor's audio is not touched).
+  caption_fixes: {三角曲: 三角区, 尴尬先: 尴尬线, 魔腿: 模特腿}
+  picture_distractions: [吃, 进食, 筷子, 喝水, 喝饮料, 玩手机, 看手机, 打哈欠, 化妆, 补妆]
   list_markers: [这是第一点, 这是第二点, 这是第三点, 第二点就是, 第三点就是, 第一个就是, 第二个就是]
-  caption_cue_chars: 16    # one on-screen caption at most (V1.0: 每句 15 字以内); longer lines are split into several
+  caption_cue_chars: 12    # one phrase at a time (the approved edit: 2-11 characters); longer lines are split
+  finish: true             # the house editing style on every video (clipflow/finish.py)
+
+# The bar every video must reach before it can be approved: the edit approved on 2026-11-30
+# (pilot/edits/人间晚秋: 22 pictures in 32.6 s, longest 2.7 s), with a little room.
+quality_bar:
+  max_average_picture_ms: 2200  # phrases stay whole
+  max_picture_ms: 3600
+  min_product_share: 0.2
+  min_anchor_share: 0.35
+  max_caption_chars: 14
+  min_caption_ms: 300
+  max_peak_db: -1.0
+  min_length_share: 0.7    # 21 s: tight beats padded (the reference videos run about 20 s)
 
 # Selling-point order by category and price band. From the V1.0 workflow design, node 6 (llm_selling_points).
 # Categories without a rule fall back to `其他`. 裤子/休闲裤, 半身裙, 连衣裙, 西装, T恤, 针织衫 still need

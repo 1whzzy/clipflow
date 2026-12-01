@@ -8,12 +8,12 @@ from .plan import (
 )
 from .request import Mode, Product, RunOptions, RunRequest, ScriptInput, SourceVideo
 from .timeline import (
-    AudioItem, Canvas, Caption, EndCard, Measured, QCCheck, QCReport, RenderResult, Timeline, VideoItem, VoiceTrack,
+    AudioItem, Canvas, Caption, EndCard, Measured, Overlay, QCCheck, QCReport, RenderResult, Timeline, VideoItem, VoiceTrack,
 )
 
 __all__ = [
     "Asset", "AssetRange", "AudioItem", "Block", "Canvas", "Caption", "ClipRef", "Contract", "Decision", "Delivery",
-    "Edit", "EndCard", "Finding", "FrameTag", "FrameTags", "Line", "Measured", "Mode", "Ms", "Part", "Plan",
+    "Edit", "EndCard", "Finding", "FrameTag", "FrameTags", "Line", "Measured", "Mode", "Ms", "Overlay", "Part", "Plan",
     "Product", "ProductBlocks", "Purpose", "QCCheck", "QCReport", "Quote", "QuoteList", "RenderResult", "Review",
     "RunOptions", "RunRequest", "ScriptInput", "ScriptLine", "ScriptLines", "SellingPoint", "SellingPoints", "Shot",
     "ShotType", "SourceVideo", "Speech", "TimeRange", "Timeline", "Transcript", "VideoItem", "VoiceTrack", "Word",
