@@ -15,7 +15,7 @@ def prepare_script(state: RunState, runtime: Runtime[RunContext]) -> dict:
     req = request(ctx, state)
     script = req.script or ScriptInput(text="", status="draft")  # no script: write a draft from the product sheet
     inp = ScriptTaskInput(product=req.product, script=script, focus=req.options.focus,
-                          rework_notes=rework_notes(ctx, state, "content"))
+                          target_ms=req.options.target_ms, rework_notes=rework_notes(ctx, state, "content"))
     result = PrepareScriptAgent().run_cached(inp, ctx.models, ctx.store)
     return {"script_lines": ctx.store.put("script_lines", to_script_lines(inp, result.output)),
             "trace": [trace("prepare_script", result)], "flags": warning_flags("prepare_script", result)}

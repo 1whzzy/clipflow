@@ -36,6 +36,7 @@ from ..contracts import (
     Transcript, Word,
 )
 from ..settings import ROOT
+from .base import pause_after
 
 PILOT = ROOT / "pilot" / "scripts"
 if str(PILOT) not in sys.path:
@@ -63,7 +64,7 @@ class Listener:
     """The listening check's process (pilot/scripts/edge_check.py --serve), started when first needed and kept:
     loading its recognizer took as long as listening. It frees the GPU by itself when idle for a few minutes."""
 
-    TIMEOUT_S = 300
+    TIMEOUT_S = 900  # it may wait its turn for the GPU (common.gpu_slot) behind another video's listening
 
     def __init__(self):
         self._proc, self._lock = None, threading.Lock()
@@ -398,6 +399,14 @@ class PilotFrames:
         except Exception:  # noqa: BLE001  not measured: as it is
             return True
         return not got or sum(x < BLURRED * usual for x in got) < BLURRED_FRAMES
+
+    def still(self, asset_id: str, at_ms: int) -> str:
+        """One frame of it as a JPEG on disk (for asking a vision model about this moment)."""
+        import vision
+
+        video = path_of(asset_id)
+        return str(vision.extract_frame(video, at_ms / 1000, ROOT / "pilot" / "work" / video.stem / "frames"
+                                        / f"s{at_ms:09d}.jpg"))
 
     def sample(self, asset_id: str, ranges: list[TimeRange], every_ms: int) -> list[Frame]:
         import vision
@@ -1057,8 +1066,24 @@ class WindowsTTS:
                     _run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
                           "-TextFile", txt, "-OutFile", part, "-Voice", voice])
                     os.replace(part, wav)
-            with wave.open(str(wav), "rb") as w:
-                duration = int(w.getnframes() * 1000 / w.getframerate())
+            first, last = _voiced(wav)
             clips.append(AudioItem(kind="voice", asset_id=str(wav.relative_to(ROOT)).replace("\\", "/"),
-                                   in_ms=0, out_ms=max(duration, 1), at_ms=0))
+                                   in_ms=max(0, first - 40), out_ms=last + pause_after(line.text), at_ms=0))
         return clips
+
+
+def _voiced(wav: Path) -> tuple[int, int]:
+    """(first, last) ms where the voice is heard in a WAV: the engine pads every line with silence."""
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(wav), "rb") as w:
+        sr, x = w.getframerate(), np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32)
+    hop = max(1, sr // 100)  # 10 ms
+    n = len(x) // hop
+    if not n:
+        return 0, max(1, len(x) * 1000 // max(sr, 1))
+    level = np.sqrt((x[:n * hop].reshape(n, hop) ** 2).mean(axis=1))
+    on = np.flatnonzero(level > level.max() * 0.03)
+    return (int(on[0]) * 10, int(on[-1]) * 10 + 10) if len(on) else (0, n * 10)

@@ -97,7 +97,7 @@ quality_bar:
   max_caption_chars: 14
   min_caption_ms: 300
   max_peak_db: -1.0
-  min_length_share: 0.85    # 21 s: tight beats padded (the reference videos run about 20 s)
+  min_length_share: 0.9     # of 34 s: 30.6 s at least; the videos should run about 35 s (2026-12-02)
 
 # Selling-point order by category and price band. From the V1.0 workflow design, node 6 (llm_selling_points).
 # Categories without a rule fall back to `其他`. 裤子/休闲裤, 半身裙, 连衣裙, 西装, T恤, 针织衫 still need

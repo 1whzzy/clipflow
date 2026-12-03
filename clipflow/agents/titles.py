@@ -81,7 +81,7 @@ class TitleAgent(Agent[TitleInput, TitleAnswer]):
     prompt_id = "titles"
     input_model = TitleInput
     output_model = TitleAnswer
-    tier = "creative"
+    tier = "check"
     max_attempts = 2
 
     def repair(self, inp, out):
@@ -126,7 +126,7 @@ class TitleJudgeAgent(Agent[TitleJudgeInput, TitleJudgeAnswer]):
     prompt_id = "title_judge"
     input_model = TitleJudgeInput
     output_model = TitleJudgeAnswer
-    tier = "reasoning"
+    tier = "check"
     max_attempts = 2
 
     def check(self, inp, out):

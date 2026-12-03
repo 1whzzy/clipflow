@@ -1,7 +1,7 @@
 ---
 prompt_id: compliance
 version: 3
-tier: reasoning
+tier: check
 owner: AI 项目组
 eval_set: review_200（历史驳回样本，待收集）
 change: v3：同一条视频里前后矛盾的说法（开头说“不是特别贴腿”，后面又说“稍微贴腿一点点”）判 fix：观众不知道该信哪句。v2：明确 fix 与 note 的界线。两次真实运行里，第一轮把主播的主观感受（“比打底裤舒服得多”“发糯”）也判成 fix，每条方案都被打回重做；改为只有会误导购买决定的说法才判 fix。

@@ -29,6 +29,10 @@ class Settings:
     llm_model: str = ""
     llm_vision_model: str = ""
     llm_routine_model: str = ""  # selling-point matching and the storyboard; empty = llm_model
+    llm_check_model: str = ""  # compliance, captions, breaks, the final read, titles; empty = llm_model
+    llm_check_effort: str = ""  # its reasoning effort, and the routine model's (e.g. low); empty = the default
+    llm_pick_model: str = ""  # cutting, judging, polishing and picking the lines; empty = llm_model
+    llm_pick_effort: str = ""  # its reasoning effort; empty = the default
     database_url: str = field(default="", repr=False)
     artifacts_dir: Path = ROOT / "pilot" / "work" / "artifacts"
 
@@ -41,6 +45,10 @@ class Settings:
             llm_model=env.get("LLM_MODEL", ""),
             llm_vision_model=env.get("LLM_VISION_MODEL", "") or env.get("LLM_MODEL", ""),
             llm_routine_model=env.get("LLM_ROUTINE_MODEL", ""),
+            llm_check_model=env.get("LLM_CHECK_MODEL", ""),
+            llm_check_effort=env.get("LLM_CHECK_EFFORT", ""),
+            llm_pick_model=env.get("LLM_PICK_MODEL", ""),
+            llm_pick_effort=env.get("LLM_PICK_EFFORT", ""),
             database_url=env.get("DATABASE_URL", ""),
         )
 

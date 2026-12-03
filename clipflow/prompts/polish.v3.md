@@ -1,7 +1,7 @@
 ---
 prompt_id: polish
 version: 3
-tier: reasoning
+tier: pick
 owner: AI 项目组
 eval_set: polish_golden（人工剪辑的旁白，待建）
 change: v3：开场标题改由 titles 在定稿后写。v2：只能在主播真正停顿的地方剪（can_start / can_end），2026-12-01 评审多处切在字上。v1：新增。2026-11-30 评审：句子被从中间剪断、卖点之间夹着闲聊和尺码话术、每条视频都以“XX穿搭”开场。

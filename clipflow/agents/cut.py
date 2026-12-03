@@ -18,11 +18,20 @@ class Phrase(BaseModel):
     end: bool = True
 
 
+class Ending(BaseModel):
+    """A whole sentence from elsewhere in the same replay that the narration may close on."""
+
+    n: int
+    text: str
+    s: float
+
+
 class CutInput(BaseModel):
     product: Product
     seconds: tuple[float, float]
     phrases: list[Phrase]
     refused: list[str] = []
+    endings: list[Ending] = []
 
 
 class Piece(BaseModel):
@@ -35,10 +44,15 @@ class CutAnswer(BaseModel):
     """The pieces of the passage that stay, in the order they are played."""
 
     cuts: list[Piece] = Field(min_length=3)
+    ending: int = 0  # n of one of `endings` to close on after the cuts; 0 = the last cut is the ending
 
 
 def phrase_line(p: Phrase) -> str:
     return f"{p.i}\t{p.s:.1f}s\t{'‖' if p.start else '·'}\t{'‖' if p.end else '·'}\t{p.text}"
+
+
+ENDING_S = 5.0  # at her own pace: about 4 s in the finished video, the longest published ending
+MAX_PIECES = 8  # the editors' videos are one stretch with a few digressions left out; every cut can clip a word
 
 
 class CutAgent(Agent[CutInput, CutAnswer]):
@@ -47,7 +61,7 @@ class CutAgent(Agent[CutInput, CutAnswer]):
     prompt_id = "cut"
     input_model = CutInput
     output_model = CutAnswer
-    tier = "reasoning"
+    tier = "pick"
     max_attempts = 3
 
     def check(self, inp, out):
@@ -64,9 +78,25 @@ class CutAgent(Agent[CutInput, CutAnswer]):
                 problems.append(f"第 {k} 段不能到 {c.last} 结束（后面没有停顿）：往后找 end=true 的，或换一段")
             if used & set(ids):
                 problems.append(f"第 {k} 段和前面的重叠")
+            elif used and c.first < max(used):  # her order (2026-12-02: reordered phrases didn't hang together)
+                problems.append(f"第 {k} 段在前一段之前：照她说的顺序，编号从小到大")
             used |= set(ids)
-            total += sum(at[i].s for i in ids)
-        lo, hi = inp.seconds
-        if not problems and not lo <= total <= hi:
-            problems.append(f"总共 {total:.1f} 秒，要求 {lo:.0f}–{hi:.0f} 秒：{'再剪紧一点' if total > hi else '再留几个有用的短语'}")
+        if out.ending and out.ending not in {e.n for e in inp.endings}:
+            problems.append(f"ending={out.ending} 不在 endings 里：填 endings 的 n，或 0")
         return problems
+
+    def quality(self, inp, answer):
+        """The length is worth asking again for, but a clean cut a little short beats none: with the places that can't
+        be cut cleanly taken out, a passage may not have enough left (2026-12-02: three products refused for it)."""
+        at = {p.i: p for p in inp.phrases}
+        chosen = next((e for e in inp.endings if e.n == answer.ending), None)
+        total = sum(at[i].s for c in answer.cuts for i in range(c.first, c.last + 1)) + (chosen.s if chosen else 0)
+        lo, hi = inp.seconds
+        out = []
+        if not lo <= total <= hi:
+            out.append(f"总共 {total:.1f} 秒，要求 {lo:.0f}–{hi:.0f} 秒：{'再剪紧一点' if total > hi else '再留几个有用的短语'}")
+        if chosen and chosen.s > ENDING_S:  # a line from elsewhere closes in one short sentence (docs/EDIT_STUDY.md 六)
+            out.append(f"结尾那句 {chosen.s:.1f} 秒，要在 {ENDING_S:.0f} 秒以内：换一句短的，或用这一段自己的收尾")
+        if len(answer.cuts) > MAX_PIECES:
+            out.append(f"剪成了 {len(answer.cuts)} 段，最多 {MAX_PIECES} 段：整句整句地留，只删跑题的整句")
+        return out

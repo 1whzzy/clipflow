@@ -34,6 +34,7 @@ class VideoItem(Part):
     zoom: tuple[float, float] = (1.0, 1.0)  # at its start and end
     focus: tuple[float, float] = (0.5, 0.5)  # what the zoom is centred on, as shares of the frame
     punch: bool = False  # a short settle at its start (a new section)
+    montage: bool = False  # the opening's pictures of the product worn: they cut on their own beat, not on the words
     smooth: Literal["none", "speed", "interpolate"] = "none"
     speed: float = 1.0  # how much faster than it happened it is played
     frame: tuple[float, float, float, float] | None = None  # (centre x, y, width, height): sharp in here, blurred around

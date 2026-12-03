@@ -1,7 +1,7 @@
 ---
 prompt_id: breaks
 version: 1
-tier: reasoning
+tier: check
 owner: AI 项目组
 eval_set: breaks_golden（人工审过的断句，待建）
 change: v1：新增。2026-12-01 评审：「这里做了一 / 点捏褶」把词切断，同类问题多次出现；剪好的句子必须由第二个人再听一遍断句。

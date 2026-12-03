@@ -1,4 +1,5 @@
 """Nodes 9–12: the shared plan stage (words → Plan → checked → confirmed)."""
+import re
 import threading
 
 from langgraph.runtime import Runtime
@@ -21,7 +22,8 @@ from ..rules import MUST_FIX, caption_edit_problems, plan_rule_findings
 from ._human import ask, blocking_issues, waivable_findings
 from ._util import load, request, rework_notes, trace, warning_flags
 
-CHARS_PER_MINUTE = 220  # V2.0 §5.1: script length → duration estimate, until TTS gives real durations
+CHARS_PER_MINUTE = 235  # script length → duration estimate where no voice can be made (V2.0 §5.1 said 220; the
+# voice-over with its pauses ran at 236 on 2026-12-03)
 
 
 def _items(ctx: RunContext, state: RunState, quotes: list | None = None) -> list[StoryItem]:
@@ -39,8 +41,22 @@ def _items(ctx: RunContext, state: RunState, quotes: list | None = None) -> list
                                    live_shot_type=seen[0].shot_type if seen else None))
         return items
     lines = load(ctx, state, "script_lines", ScriptLines).lines
-    return [StoryItem(seq=ln.seq, text=ln.text, point=ln.point,
-                      duration_ms=max(1000, len(_norm(ln.text)) * 60_000 // CHARS_PER_MINUTE)) for ln in lines]
+    return [StoryItem(seq=ln.seq, text=ln.text, point=ln.point, duration_ms=ms)
+            for ln, ms in zip(lines, voice_lengths(ctx, state, lines), strict=True)]
+
+
+def voice_lengths(ctx: RunContext, state: RunState, lines: list) -> list[int]:
+    """How long each line of the voice-over lasts. The voice is made now (each line is kept, so the tts step only
+    picks it up): footage chosen for an estimate ran short or long once the real voice came (2026-12-03 review).
+    No voice to be had: the estimate."""
+    req = request(ctx, state)
+    try:
+        clips = ctx.tts.speak(req.run_id, lines, req.options.voice)
+        if len(clips) == len(lines):
+            return [max(1000, c.out_ms - c.in_ms) for c in clips]
+    except Exception:  # noqa: BLE001  no TTS service here: estimate
+        pass
+    return [max(1000, len(_norm(ln.text)) * 60_000 // CHARS_PER_MINUTE) for ln in lines]
 
 
 def storyboard(state: RunState, runtime: Runtime[RunContext]) -> dict:
@@ -52,10 +68,19 @@ def storyboard(state: RunState, runtime: Runtime[RunContext]) -> dict:
                                         ctx.store)
 
     b_inp = board_input(ctx, state, req, items, selling.output)
-    board = StoryboardAgent().run_cached(b_inp, ctx.models, ctx.store)
+    fixed = load(ctx, state, "proofread", Proofread) if state.get("proofread") else None
+    entries = []
+    if req.mode == "material":  # where a viewer would pause in each line: the captions and pictures change there
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:  # at the same time as the storyboard
+            breaks = pool.submit(caption_breaks, ctx, req, items)
+            board = StoryboardAgent().run_cached(b_inp, ctx.models, ctx.store)
+            fixed, entries = breaks.result()
+    else:
+        board = StoryboardAgent().run_cached(b_inp, ctx.models, ctx.store)
     plan = to_plan(b_inp, board.output)
-    if state.get("proofread"):  # captions with the recognizer's mistakes fixed, and where to break them (字幕校对)
-        fixed = load(ctx, state, "proofread", Proofread)
+    if fixed:  # captions with the recognizer's mistakes fixed, and where to break them (字幕校对)
         shots = []
         for s in plan.shots:
             caption = fixed.captions.get(s.line, s.caption)
@@ -67,8 +92,23 @@ def storyboard(state: RunState, runtime: Runtime[RunContext]) -> dict:
                                        "title_look": picked.title_look, "polished": picked.polished or not ctx.rules.finish})
     return {"selling": ctx.store.put("selling", selling.output),
             "plan": ctx.store.put("plan", plan), "plan_by": "agent",
-            "trace": [trace("storyboard", selling), trace("storyboard", board)],
+            "trace": [trace("storyboard", selling), trace("storyboard", board), *entries],
             "flags": warning_flags("selling", selling) + warning_flags("storyboard", board)}
+
+
+def caption_breaks(ctx: RunContext, req, items: list[StoryItem]) -> tuple[Proofread | None, list]:
+    """Material mode: 字幕校对 on the script's lines, for where to break each into caption pieces (an even split cut
+    「小 / 熊」, 2026-12-03). The words are the script's own: a piece that changes one is dropped by the agent."""
+    from ..agents.captions import CaptionAgent, CaptionInput, CaptionLine, proofread
+
+    inp = CaptionInput(product=req.product, lines=[CaptionLine(seq=i.seq, text=i.text) for i in items],
+                       known_fixes={}, max_chars=ctx.rules.caption_cue_chars)
+    try:
+        result = CaptionAgent().run_cached(inp, ctx.models, ctx.store)
+    except Exception:  # noqa: BLE001  no breaks: split at punctuation, as before
+        return None, []
+    fixed = proofread(inp, result.output)
+    return Proofread(captions={}, cues=fixed.cues), [trace("storyboard", result)]
 
 
 def _proofread(ctx: RunContext, state: RunState) -> dict[str, str]:
@@ -82,7 +122,18 @@ def board_input(ctx: RunContext, state: RunState, req, items: list[StoryItem], s
     return StoryboardInput(run_id=req.run_id, mode=req.mode, product=req.product.name, category=req.product.category,
                            items=items, selling=selling, target_ms=req.options.target_ms,
                            max_same_in_a_row=ctx.rules.max_same_shot_type_in_a_row, plan_version=previous + 1,
+                           footage_types=footage_types(ctx, req) if req.mode == "material" else [],
                            rework_notes=rework_notes(ctx, state))
+
+
+def footage_types(ctx: RunContext, req) -> list[str]:
+    """The kinds of picture the library has of this product: material mode can show nothing else, so the storyboard
+    picks among them (it asked for kinds that weren't there, and code swapped them silently)."""
+    try:
+        found = ctx.library.find(req.product.name, req.product.colors, None, 0)
+    except Exception:  # noqa: BLE001  no library here: any kind
+        return []
+    return sorted({r.shot_type for _, r in found if r.shot_type})
 
 
 def prefetch_plan(ctx: RunContext, state: RunState, req, quotes: list) -> list:
@@ -425,6 +476,84 @@ def phrase_beats(cues: list[str], at: list[int], length: int, first_ms: int = BE
     return [tuple(x) for x in out]
 
 
+FOOTAGE_BEAT_MS = (1500, 2400, 3000)  # shortest, usual and longest picture of footage under a voice-over
+RELATED = {  # what else can be shown under a line that asks for this kind of picture, closest first
+    "look_full": ("look_half", "hanging", "flat_lay"), "look_half": ("look_full", "hanging", "flat_lay"),
+    "detail_fabric": ("detail_fit", "detail_color", "flat_lay"), "detail_color": ("detail_fabric", "hanging", "flat_lay"),
+    "detail_fit": ("detail_fabric", "look_half", "hanging"), "detail_match": ("flat_lay", "look_full", "hanging"),
+    "flat_lay": ("hanging", "detail_fabric"), "hanging": ("flat_lay", "detail_fabric"),
+}
+
+
+def cue_starts(cues: list[str], length: int) -> list[int]:
+    """When each caption piece of a line of voice-over starts: by its share of the characters (the voice reads at an
+    even pace). The pictures change on these too, so caption and picture change together."""
+    total = sum(len(_norm(c)) for c in cues) or 1
+    out, done = [], 0
+    for c in cues:
+        out.append(round(length * done / total))
+        done += len(_norm(c))
+    return out
+
+
+def beat_lengths(text: str, length: int, cues: list[str] | None = None, lo: int = FOOTAGE_BEAT_MS[0],
+                 aim: int = FOOTAGE_BEAT_MS[1], hi: int = FOOTAGE_BEAT_MS[2]) -> list[int]:
+    """The pictures' lengths under one line of voice-over, each lo-hi ms (a little more either side to land on a
+    pause), changing where the line pauses: where its caption pieces `cues` start, else at its punctuation, placed by
+    its share of the characters. Elsewhere only when no pause fits. A line no longer than `hi` is one picture."""
+    if length <= hi:
+        return [length]
+    parts = cues if cues and len(cues) > 1 else [p for p in re.split(r"(?<=[，。！？；：、,.!?;:…])", text) if _norm(p)]
+    marks = set(cue_starts(parts, length)[1:])
+    step = 100
+    points = sorted({0, length, *marks, *range(step, length, step)})
+    # a picture may run this much shorter or longer to change on a pause (the bar: 4.8 s at most)
+    short, long = 300, 600
+
+    def cost(a: int, b: int) -> float | None:
+        n, pause = b - a, b == length or b in marks
+        if not lo - (short if pause else 0) <= n <= hi + (long if pause else 0):
+            return None
+        return ((n - aim) / 1000) ** 2 + (0 if pause else 6)  # off a pause: the picture changes mid-phrase
+
+    best: dict[int, tuple[float, int]] = {0: (0.0, -1)}
+    for j, b in enumerate(points[1:], start=1):
+        options = [(best[a][0] + c, a) for a in points[:j] if a in best for c in [cost(a, b)] if c is not None]
+        if options:
+            best[b] = min(options)
+    if length not in best:  # nothing fits (a line under 2 x lo): halves
+        return [length // 2, length - length // 2]
+    cuts, at = [], length
+    while at > 0:
+        cuts.append(at)
+        at = best[at][1]
+    cuts = cuts[::-1]
+    return [y - x for x, y in zip([0, *cuts[:-1]], cuts, strict=True)]
+
+
+def footage_pictures(ctx: RunContext, product: str, shot, colors: list[str], named: str | None, found: list,
+                     used: list) -> list[ClipRef]:
+    """Material mode: the line's pictures, a new one at each of its pauses (beat_lengths), every one a moment of the
+    product's footage not on screen yet, alternating the kind the line asks for with a related one. One picture held
+    over a whole line was 5-11 s of one shot (2026-12-03: every picture of a video failed the 4.8 s bar)."""
+    own = found
+    other = [f for kind in RELATED.get(shot.shot_type, ()) for f in _find(ctx, product, colors, kind, 0, named)]
+    anything = _find(ctx, product, colors, None, 0, named)
+    out: list[ClipRef] = []
+    for k, ms in enumerate(beat_lengths(shot.line or shot.caption or "", shot.duration_ms, shot.caption_cues)):
+        pools = [own, other, anything] if k % 2 == 0 or not other else [other, own, anything]
+        got = next((g for pool in pools if pool for g in [_unused(pool, ms, used)] if g), None)
+        if got is None:  # every moment is on screen already: the least shown one again, never past its end
+            longest = max(found or anything, key=lambda f: f[1].end_ms - f[1].start_ms, default=None)
+            if longest is None:
+                break
+            a, r = longest
+            got = (a, r.start_ms)
+            ms = min(ms, r.end_ms - r.start_ms)
+        out.append(ClipRef(asset_id=got[0], in_ms=got[1], out_ms=got[1] + ms))
+    return out
+
+
 def footage_budget(run_id: str, plan: Plan) -> float:
     """How much product footage this video takes: a share that varies from video to video, as the published ones do
     (8 of 163 shots are clearly filmed elsewhere, in 3 of 15 videos, up to 27 % of one; many more can't be told)."""
@@ -536,6 +665,108 @@ def beat_pictures(ctx: RunContext, req, shot, live: Speech, clauses: dict, tags:
     if len(pics) < 2:
         return None
     return shot.model_copy(update={"clip": pics[0], "cutaways": pics[1:], "speech": live}), kinds
+
+
+# ---- the try-on opening ---------------------------------------------------------------------------
+# 2026-12-02, three of the shop's edits the manager called stronger (伦敦晚叙, 冰岛沉光, 野序逐光): each opens
+# on the product worn, not on the anchor talking. 3-4 s of a model in the outfit, full length or half,
+# posing or turning, in 2-6 pictures of 0.4-1.7 s, the hook running across them as a voice-over; only then
+# her, talking. Ours opened on 1.7 s of her talking, often holding the product, which didn't draw anyone in.
+TRY_ON_MS = 3000  # how long the opening shows the product worn before her own picture
+TRY_ON_PICTURE_MS = 1000  # each picture of it
+TRY_ON_MIN = 2  # fewer pictures than this is no montage: the opening stays as it was
+TRY_ON_LEAST_MS = 800  # what is left of TRY_ON_MS after the hook line: on into the next line only from this much
+BUSY_HANDS = ("低头", "织物", "衣物", "拿起", "举起", "手里")  # handling something else: other moments first
+
+
+def try_on_opening(ctx: RunContext, req, shot, live: Speech, tags: list, taken: list, used: list,
+                   worn: str | None, want_ms: int = TRY_ON_MS) -> tuple[object, list[str], int] | None:
+    """(shot, what each picture shows, how long the product worn is shown): the shot as a montage of the product
+    worn for its first `want_ms`, then her own picture at the words to the end (a short hook line is all montage,
+    and the next line takes the rest of TRY_ON_MS); None when fewer than TRY_ON_MIN pictures of it are found. Footage of a model wearing it (the
+    library's look_full, then look_half) first, then moments of the replay where she wears it: clear, the same
+    item, quiet (posing, not talking: her lips would say other words), in the picture and sharp, each at least
+    APART_MS from the others and from anything on screen."""
+    from ..workers.pilot import _same_color
+
+    span = shot.duration_ms if shot.duration_ms < want_ms + BEAT_MS[0] else want_ms
+    cued = live is not None and shot.cue_at and len(shot.cue_at) == len(shot.caption_cues)
+    if cued and span < shot.duration_ms:  # her own picture comes back where a phrase starts, not inside one
+        starts = [a for a in shot.cue_at if 1600 <= a <= min(want_ms + BEAT_MS[0], shot.duration_ms - BEAT_MS[0])]
+        span = min(starts, key=lambda a: abs(a - want_ms)) if starts else span
+    n = max(TRY_ON_MIN, round(span / TRY_ON_PICTURE_MS))
+    ms = span // n
+    named = named_color(shot.line or "", req.product.colors)
+    color = named or worn
+    pics: list[tuple[ClipRef, str]] = []
+    for kind in WORN_TYPES:
+        found = _find(ctx, req.product.name, [color] if color else req.product.colors, kind, ms, color)
+        while len(pics) < n and (got := _unused(found, ms, used)):
+            pics.append((ClipRef(asset_id=got[0], in_ms=got[1], out_ms=got[1] + ms), kind))
+    if len(pics) < n and live is not None:
+        face, clear, absent = (getattr(ctx.frames, k, None) for k in ("face", "clear", "absent"))
+        stops = getattr(ctx.asr, "stops", None)
+        room = int(ms * SPEED_ROOM)
+
+        def quiet(a, b) -> bool:
+            if not stops:
+                return True
+            try:
+                silent = [s for k in range(a // MUTE_CHUNK_MS, (b - 1) // MUTE_CHUNK_MS + 1)
+                          for s in _stops_of(ctx, live.asset_id, k)]
+                return sum(max(0, min(b, y) - max(a, x)) for x, y in silent) >= MUTE_SHARE * (b - a)
+            except Exception:  # noqa: BLE001
+                return False
+
+        def fits(a, b) -> bool:
+            if any(a - APART_MS < y and x < b + APART_MS for x, y in taken):
+                return False
+            if not quiet(a, b):
+                return False
+            try:
+                if absent and absent(live.asset_id, a, b, STEPS_OUT_MS):
+                    return False
+                if clear and not clear(live.asset_id, a):
+                    return False
+                return not face or bool(face(live.asset_id, (a + b) // 2))
+            except Exception:  # noqa: BLE001
+                return False
+
+        good = [t for t in tags if t.asset_id == live.asset_id and t.shot_type in WORN_TYPES
+                and t.product_visible == "clear" and t.same_item == "yes"
+                and abs(t.at_ms - live.in_ms) <= SAME_OUTFIT_MS and not _distraction(t, ctx.rules.picture_distractions)
+                and not (color and t.color and not _same_color(t.color, color))]
+        # full length first, then the nearest to the line (the same light and hair)
+        busy = lambda t: bool(t.action) and any(w in t.action for w in BUSY_HANDS)  # noqa: E731
+        for t in sorted(good, key=lambda t: (t.shot_type != "look_full", busy(t), abs(t.at_ms - live.in_ms))):
+            if len(pics) >= n:
+                break
+            a = max(0, t.at_ms - room // 2)
+            if fits(a, a + room):
+                taken.append((a, a + room))
+                pics.append((ClipRef(asset_id=live.asset_id, in_ms=a, out_ms=a + ms, room_ms=room - ms), "replay_" + t.shot_type))
+    if len(pics) < TRY_ON_MIN:
+        return None
+    pics = pics[:n]
+    shown = span if len(pics) == n else ms * len(pics)
+    clip, kind = pics[-1]  # the last picture takes what the even split left over
+    pics[-1] = (clip.model_copy(update={"out_ms": clip.in_ms + shown - ms * (len(pics) - 1)}), kind)
+    rest = []
+    if live is not None and shot.duration_ms - shown >= BEAT_MS[0]:
+        # then her, at the words, a new picture where each caption phrase starts (one held 6.7 s, 2026-12-02)
+        marks = [shown]
+        for a in sorted(shot.cue_at if cued else []):
+            if a >= marks[-1] + BEAT_MS[0] and a <= shot.duration_ms - BEAT_MS[0]:
+                marks.append(a)
+        rest = [(ClipRef(asset_id=live.asset_id, in_ms=live.in_ms + a, out_ms=live.in_ms + b), "live")
+                for a, b in zip(marks, [*marks[1:], shot.duration_ms])]
+    if not rest:  # the last picture of it runs to the end of the line
+        clip, kind = pics[-1]
+        pics[-1] = (clip.model_copy(update={"out_ms": clip.in_ms + shot.duration_ms - ms * (len(pics) - 1)}), kind)
+    clips = [c for c, _ in pics + rest]
+    shown = shot.duration_ms if not rest else shown
+    return (shot.model_copy(update={"clip": clips[0], "cutaways": clips[1:], "try_on_ms": shown,
+                                    **({"speech": live} if live else {})}), [k for _, k in pics + rest], shown)
 
 
 def _steps_out(ctx: RunContext, live: Speech, a: int, b: int) -> bool:
@@ -708,6 +939,12 @@ def enough_ms(ctx: RunContext, req) -> float:
     return req.options.target_ms[0] * ctx.rules.bar.min_length_share * ctx.limits.tempo + ROOM_MS
 
 
+def most_ms(ctx: RunContext, req) -> float:
+    """How much speech, at her own pace, still fits the longest video once played faster (the cut and the judge
+    count her own seconds: before 2026-12-02 they were given the finished length, which cut the videos short)."""
+    return req.options.target_ms[1] * ctx.limits.tempo
+
+
 def uncuttable(ctx: RunContext, asset_id: str) -> list[tuple[int, int]]:
     """[(start, end)] of the clauses of this replay a quote can't begin or end on: she runs straight on there, and
     no cut gave clean words (the listening check). Remembered, so that no later video tries it again."""
@@ -795,6 +1032,9 @@ def match_assets(state: RunState, runtime: Runtime[RunContext]) -> dict:
     closeups_left = (len(plan.shots) * 2 + 2) // 3 if req.options.closeups else 0
     budget_ms = footage_budget(req.run_id, plan) if ctx.limits.phrases and req.options.closeups else None
     inserts: list = []  # (asset, start, end) of close-up footage on screen or reserved: no insert repeats it
+    footage_used: list = []  # material mode: (asset, start, end) of footage on screen
+    try_on_left = TRY_ON_MS if ctx.limits.try_on_opening else 0  # the opening's montage of the product worn
+    opening_shots = 0  # lines it covers so far
     for shot in plan.shots:
         live, distracted, shows_product, closeup = None, False, False, []
         if shot.seq in windows:
@@ -809,6 +1049,19 @@ def match_assets(state: RunState, runtime: Runtime[RunContext]) -> dict:
             if shot is plan.shots[-1]:  # the closing shot: the product clearly in view, or footage of it
                 shows_product = shows_product and sum(t.product_visible == "clear" for t in seen) * 2 >= len(seen)
             needs_detail = shot.shot_type.startswith("detail") and all(t.shot_type != shot.shot_type for t in seen)
+            if try_on_left >= TRY_ON_LEAST_MS and len(shots) == opening_shots:  # the hook over the product worn
+                opened = try_on_opening(ctx, req, shot, live, tags, taken, inserts,
+                                        worn_color(seen, req.product.colors) or worn_color(shown, req.product.colors),
+                                        try_on_left)
+                if opened:
+                    shots.append(opened[0])
+                    opening_shots += 1
+                    try_on_left -= opened[2] if opened[2] >= shot.duration_ms else try_on_left
+                    flags.append(f"try_on_opening:shot{shot.seq}:" + ",".join(opened[1]))
+                    continue
+                if not opening_shots:
+                    flags.append("try_on_opening:none")  # no footage of it worn: the opening stays on her
+                try_on_left = 0
             # a long line: the picture changes every 1-2 s on the words, her voice running on
             # (before a whole-line close-up: one close-up held for 11 s was as rigid as her, 2026-11-30)
             beat = beat_pictures(ctx, req, shot, live, clauses, tags, taken, inserts,
@@ -892,6 +1145,13 @@ def match_assets(state: RunState, runtime: Runtime[RunContext]) -> dict:
             if live is None:
                 gaps.append(f"镜头 {shot.seq}：缺 {shot.shot_type} 素材（{shot.duration_ms / 1000:.1f} 秒）")
             continue
+        if live is None and state["mode"] == "material":
+            pictures = footage_pictures(ctx, req.product.name, shot, colors, named, found, footage_used)
+            if pictures:
+                cue_at = cue_starts(shot.caption_cues, shot.duration_ms) if len(shot.caption_cues) > 1 else []
+                shots.append(shot.model_copy(update={"clip": pictures[0], "cutaways": pictures[1:], "cue_at": cue_at}))
+                flags.append(f"footage_beats:shot{shot.seq}:{len(pictures)}")
+                continue
         ranking[len(shots)] = (AssetInput(
             seq=shot.seq, line=shot.line, purpose=shot.purpose, shot_type=shot.shot_type, need_ms=shot.duration_ms,
             colors=req.product.colors, candidates=[
@@ -1116,12 +1376,16 @@ def apply_edits(plan: Plan, decision: Decision) -> Plan:
             shots[e.seq] = shot.model_copy(update={"caption": e.value, "cues_by": ""})
         elif e.kind == "asset":
             clip = shot.alternates[e.value] if isinstance(e.value, int) else ClipRef.model_validate(e.value)
-            shots[e.seq] = shot.model_copy(update={"clip": clip, "cutaways": []})  # the reviewer's picture, whole
+            shots[e.seq] = shot.model_copy(update={"clip": clip, "cutaways": [], "try_on_ms": 0})  # the reviewer's picture, whole
         elif e.kind == "cut" and shot.clip:
             clip = shot.clip.model_copy(update={"in_ms": e.value["in_ms"], "out_ms": e.value["out_ms"]})
             speech = shot.speech
             if speech and speech.kind == "live" and speech.asset_id == clip.asset_id:
                 speech = speech.model_copy(update={"in_ms": clip.in_ms, "out_ms": clip.out_ms})
+            elif speech and speech.kind == "voice":  # the voice-over is the shot's length: the cut only says
+                # where the picture starts (cutting the shot short cut the voice off mid-sentence)
+                length = speech.out_ms - speech.in_ms
+                clip = clip.model_copy(update={"out_ms": clip.in_ms + length})
             shots[e.seq] = shot.model_copy(update={"clip": clip, "speech": speech, "cutaways": [], "heard": "",
                                                    "duration_ms": clip.out_ms - clip.in_ms})
         elif e.kind == "delete":

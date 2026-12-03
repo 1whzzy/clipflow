@@ -80,7 +80,7 @@ class JudgeAgent(Agent[JudgeInput, JudgeAnswer]):
     prompt_id = "judge"
     input_model = JudgeInput
     output_model = JudgeAnswer
-    tier = "reasoning"
+    tier = "pick"
     max_attempts = 3
 
     def messages(self, inp):
@@ -135,7 +135,7 @@ class ReviewInput(BaseModel):
 class ReviewedLine(BaseModel):
     seq: int
     ok: bool
-    kind: Literal["none", "chat", "order", "unclear", "stutter", "half", "off_topic", "negative"] = "none"
+    kind: Literal["none", "chat", "order", "unclear", "stutter", "half", "off_topic", "negative", "ending"] = "none"
     why: str = ""
 
 
@@ -151,7 +151,7 @@ class ReviewAgent(Agent[ReviewInput, ReviewAnswer]):
     prompt_id = "review_narration"
     input_model = ReviewInput
     output_model = ReviewAnswer
-    tier = "reasoning"
+    tier = "check"
     max_attempts = 2
 
     def check(self, inp, out):

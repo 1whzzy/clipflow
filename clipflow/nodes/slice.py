@@ -15,7 +15,7 @@ from ..agents.breaks import BreakLine, BreaksAgent, BreaksInput
 from ..agents.judge import Clause, FinalLine, JudgeAgent, JudgeInput, ReviewAgent, ReviewInput, Version, VersionLine
 from ..agents.titles import NumberedTitle, TitleAgent, TitleInput, TitleJudgeAgent, TitleJudgeInput, TitleLine
 from ..agents.titles import chosen as chosen_title
-from ..agents.cut import CutAgent, CutInput, Phrase
+from ..agents.cut import CutAgent, CutInput, Ending, Phrase
 from ..agents.compliance import ReviewShot, quote_input, vetted
 from ..agents.locate import LocateInput, to_blocks
 from ..agents.script import QuoteRules, RefHook, SelectInput, quote_ms, to_quotes
@@ -27,7 +27,7 @@ from ..graph.context import RunContext
 from ..graph.state import RunState
 from ..storage.artifacts import content_hash
 from ._util import load, request, rework_notes, trace, warning_flags
-from .plan import NOT_CLEAN, cut_points, enough_ms, listen_to, prefetch_plan, uncuttable
+from .plan import NOT_CLEAN, cut_points, enough_ms, listen_to, most_ms, prefetch_plan, uncuttable
 
 
 def transcribe(state: RunState, runtime: Runtime[RunContext]) -> dict:
@@ -487,10 +487,14 @@ def _best_of(ctx: RunContext, req, clauses: Transcript, inp: SelectInput, rows: 
     asks = [_only(inp, s).model_copy(update={"take": inp.take + k}) for k in range(ctx.limits.versions) for s in sat]
     asks = asks[:ctx.limits.versions]
 
+    endings = _endings(inp, clauses, rows, clean) if ctx.limits.phrases and clean is not None else []
+    if ctx.limits.phrases and clean is not None and (wide := _wide(inp, clauses, rows, clean)):
+        asks.append(wide)
+
     def make(ask):
         try:
             if ctx.limits.phrases and clean is not None:
-                return _cut(ctx, req, clauses, ask, clean, stuck)
+                return _cut(ctx, req, clauses, ask, clean, stuck, endings=endings)
             pick = one_attempt.run_cached(ask, ctx.models, ctx.store)
             narration, *rest = _polish(ctx, req, clauses, to_quotes(ask, pick.output), inp.risky, clean)
             return pick, _clean_sounding(ctx, clauses, narration), *rest
@@ -521,13 +525,16 @@ def _best_of(ctx: RunContext, req, clauses: Transcript, inp: SelectInput, rows: 
             i=i, text=by_i[i].text, s=round((by_i[i].end_ms - by_i[i].start_ms) / 1000, 1), start=i not in stuck and (clean is None or i in clean[0]),
             end=i not in stuck and (clean is None or i in clean[1])) for i in ids])
 
-    lo, hi = req.options.target_ms
     # a cut list opens on its own passage's strongest phrase, as the published videos do
     openings = [] if ctx.limits.phrases and clean is not None else _openings(ctx, inp, clauses, rows, clean)
     todo = list(dict.fromkeys([tuple(q.line_ids) for m in good for q in m[1].quotes] + [tuple(ids) for ids, _ in openings]))
     with ThreadPoolExecutor(max_workers=6) as pool:  # how each line starts to look: only a clear one may open
         seen_clear = dict(zip(todo, pool.map(is_clear, todo), strict=True))
-    question = JudgeInput(product=req.product, seconds=(enough_ms(ctx, req) / 1000, hi / 1000), versions=[
+    # the judge may only use one version's lines: when every version came out short, the longest is what there is
+    # (2026-12-02: with the 35 s videos, 奶芙蜜桃's judge failed; versions all too short is the likely reason)
+    longest = max(sum(by_i[i].end_ms - by_i[i].start_ms for q in m[1].quotes for i in q.line_ids) for m in good)
+    seconds = (min(enough_ms(ctx, req), longest * 0.97) / 1000, most_ms(ctx, req) / 1000)
+    question = JudgeInput(product=req.product, seconds=seconds, versions=[
         Version(n=k, lines=[line(q.seq, q.line_ids) for q in m[1].quotes]) for k, m in enumerate(good, 1)],
         openings=[line(k, ids) for k, (ids, _) in enumerate(openings, 1)])
     flags = [f"versions:{len(good)}/{len(asks)}"]
@@ -536,7 +543,7 @@ def _best_of(ctx: RunContext, req, clauses: Transcript, inp: SelectInput, rows: 
         try:
             judged = _again(lambda q=question: JudgeAgent().run_cached(q, ctx.models, ctx.store))
         except Exception as e:  # noqa: BLE001
-            flags.append(f"judge_unavailable:{type(e).__name__}")
+            flags.append(f"judge_unavailable:{type(e).__name__} {str(e)[:160]}")
             pick, quotes, titles, _, notes = good[0]
         else:
             judged_ok = True
@@ -556,12 +563,20 @@ def _best_of(ctx: RunContext, req, clauses: Transcript, inp: SelectInput, rows: 
                     "point": base.point if c.source == "version" else "开头"}))
             quotes = quotes.model_copy(update={"quotes": made})
             notes = [x for x in notes if not x.startswith(("weak_hook", "polish_"))]  # it is another narration now
-        quotes, entry, more = _final_review(ctx, req, clauses, quotes)
+        quotes, entry, more, rough = _review_and_listen(ctx, req, clauses, quotes)  # side by side
         entries += [entry] if entry else []
-        rough = _rough(ctx, clauses, quotes)  # every line listened to as it would be cut
+        mended: list[str] = []
         if ctx.limits.phrases and clean is not None and rough:
+            quotes, mended, rough = _mend(ctx, req, clauses, quotes, rough, clean, stuck)
+            if mended and not rough:  # a line was trimmed: read once more, as a viewer hears it
+                quotes, entry, more = _final_review(ctx, req, clauses, quotes)
+                entries += [entry] if entry else []
+            more = [*more, *mended]
+        if ctx.limits.phrases and clean is not None and rough:  # what code could not mend: cut again
             best = out.best - 1 if judged_ok else 0
-            quotes, more = _cut_again(ctx, req, clauses, asks_of[best], clean, stuck, quotes, rough, refused)
+            quotes, more = _cut_again(ctx, req, clauses, asks_of[best], clean, stuck, quotes, rough, refused,
+                                       endings)
+            more = [*mended, *more]
             break
         if rough and round_ < 2:
             more = [*more, *(f"narration:{q.text[:14]}：剪出来声音不干净" for q in quotes.quotes if q.seq in rough)]
@@ -577,7 +592,8 @@ def _best_of(ctx: RunContext, req, clauses: Transcript, inp: SelectInput, rows: 
 CUT_AGAIN = 4
 
 
-def _cut_again(ctx: RunContext, req, clauses: Transcript, ask: SelectInput, clean, stuck, quotes, rough: dict, refused: list) -> tuple:
+def _cut_again(ctx: RunContext, req, clauses: Transcript, ask: SelectInput, clean, stuck, quotes, rough: dict, refused: list,
+               endings=()) -> tuple:
     """(narration, flags): the same passage cut again without the places where no clean cut could be made, until every
     line sounds right as it would be cut; the last try as it is otherwise (the quality check then refuses it)."""
     stuck, refused, more = set(stuck), list(refused), []
@@ -588,15 +604,66 @@ def _cut_again(ctx: RunContext, req, clauses: Transcript, ask: SelectInput, clea
                 stuck |= {q.line_ids[0]} if "开头" in note else {q.line_ids[-1]} if "结尾" in note else set()
                 refused.append(f"{q.text[:14]}：{note or '声音不干净'}")
         try:
-            quotes = _cut(ctx, req, clauses, ask, clean, frozenset(stuck), refused)[1]
+            quotes = _cut(ctx, req, clauses, ask, clean, frozenset(stuck), refused, endings)[1]
         except Exception as e:  # noqa: BLE001
-            return _leave_out(ctx, req, clauses, quotes, list(rough)), [f"cut_again_failed:{type(e).__name__}"]
+            return _leave_out(ctx, req, clauses, quotes, list(rough)), [f"cut_again_failed:{type(e).__name__} {str(e)[:120]}"]
         quotes, _, more = _final_review(ctx, req, clauses, quotes)
         rough = _rough(ctx, clauses, quotes)
         if not rough and not any(f.startswith("narration:") for f in more):
             return quotes, [*more, f"cut_again:{n + 1}"]
         refused += [f.partition(":")[2] for f in more if f.startswith("narration:")]
     return _leave_out(ctx, req, clauses, quotes, list(rough)), [*more, f"cut_again:{CUT_AGAIN}"]
+
+
+def _review_and_listen(ctx: RunContext, req, clauses: Transcript, quotes) -> tuple:
+    """(narration as _final_review leaves it, trace entry, flags, {line: what is wrong} as _rough hears it): the two
+    at once, one a model call and one the GPU (one after the other they took 25-35 s, 2026-12-02)."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        read = pool.submit(_final_review, ctx, req, clauses, quotes)
+        heard = pool.submit(_rough, ctx, clauses, quotes)
+        (kept, entry, more), rough = read.result(), heard.result()
+    by_ids = {tuple(q.line_ids): rough[q.seq] for q in quotes.quotes if q.seq in rough}
+    return kept, entry, more, {q.seq: by_ids[tuple(q.line_ids)] for q in kept.quotes if tuple(q.line_ids) in by_ids}
+
+
+def _mend(ctx: RunContext, req, clauses: Transcript, quotes, rough: dict, clean, stuck) -> tuple:
+    """(narration, flags, {line: what is still wrong}): the lines that start or end inside a word trimmed to the
+    nearest clause where she really stops, and heard again; the ones that can't be, left out while the video stays
+    long enough. Each line that sounded wrong used to cost a whole new cut of the passage, a model call, a review and
+    another listening, about 50 s a round and up to four rounds (2026-12-02: 人间晚秋 and 寒屿清川, two rounds each)."""
+    by_i = {c.i: c for c in clauses.lines}
+    starts, ends = clean[0] - set(stuck), clean[1] - set(stuck)
+    trimmed, drop = {}, []
+    for q in quotes.quotes:
+        if q.seq not in rough:
+            continue
+        note, ids = rough[q.seq], list(q.line_ids)
+        if "开头" in note:
+            ids = ids[1:]
+            while ids and ids[0] not in starts:
+                ids = ids[1:]
+        if "结尾" in note:
+            ids = ids[:-1]
+            while ids and ids[-1] not in ends:
+                ids = ids[:-1]
+        long_enough = ids and by_i[ids[-1]].end_ms - by_i[ids[0]].start_ms >= ctx.rules.min_quote_ms
+        if ("开头" in note or "结尾" in note) and long_enough:
+            trimmed[q.seq] = ids
+        else:
+            drop.append(q.seq)
+    mended = quotes.model_copy(update={"quotes": [
+        q.model_copy(update={"line_ids": trimmed[q.seq], "text": "".join(by_i[i].text for i in trimmed[q.seq])})
+        if q.seq in trimmed else q for q in quotes.quotes]})
+    if trimmed:
+        quiet = getattr(ctx.asr, "quietest", None)
+        heard = listen_to(ctx, [(q.seq, q.asset_id, cut_points(by_i, q.line_ids, ctx.rules, quiet, q.asset_id), q.text)
+                                for q in mended.quotes if q.seq in trimmed])
+        drop += [seq for seq, r in heard.items() if r["status"] in NOT_CLEAN]
+    left = {tuple(q.line_ids): rough[q.seq] for q in mended.quotes if q.seq in drop}
+    kept = _leave_out(ctx, req, clauses, mended, drop)
+    still = {q.seq: left[tuple(q.line_ids)] for q in kept.quotes if tuple(q.line_ids) in left}
+    gone = len(mended.quotes) - len(kept.quotes)
+    return kept, [f"mended:trimmed{len(trimmed)}:dropped{gone}"] if trimmed or gone else [], still
 
 
 def _rough(ctx: RunContext, clauses: Transcript, quotes) -> dict[int, str]:
@@ -640,13 +707,19 @@ def _leave_out(ctx: RunContext, req, clauses: Transcript, quotes, cut: list[int]
                                                 for n, (q, r) in enumerate(zip(kept, roles, strict=True), 1)]})
 
 
-def _cut(ctx: RunContext, req, clauses: Transcript, ask: SelectInput, clean, stuck, refused=()):
-    """One passage → (cut list, narration, None, trace entries, notes), as `make` returns it."""
+def _cut(ctx: RunContext, req, clauses: Transcript, ask: SelectInput, clean, stuck, refused=(), endings=()):
+    """One passage → (cut list, narration, None, trace entries, notes), as `make` returns it. `endings`: lines from
+    elsewhere in the replay it may close on instead, as the editors sometimes do (docs/EDIT_STUDY.md 六)."""
     by_i = {c.i: c for c in ask.clauses}
-    lo, hi = req.options.target_ms
-    inp = CutInput(product=req.product, refused=list(refused), seconds=(enough_ms(ctx, req) / 1000, hi / 1000), phrases=[
+    whole = {c.i: c for c in clauses.lines}
+    mine = set(by_i)
+    closing = [(ids, text) for ids, text in endings if not mine & set(ids) and not set(stuck) & set(ids)][:MAX_ENDINGS]
+    seconds = (enough_ms(ctx, req) / 1000, most_ms(ctx, req) / 1000)
+    inp = CutInput(product=req.product, refused=list(refused), seconds=seconds, phrases=[
         Phrase(i=c.i, text=c.text, s=round((c.end_ms - c.start_ms) / 1000, 1), start=c.i in clean[0] and c.i not in stuck,
-               end=c.i in clean[1] and c.i not in stuck) for c in ask.clauses])
+               end=c.i in clean[1] and c.i not in stuck) for c in ask.clauses], endings=[
+        Ending(n=k, text=text, s=round((whole[ids[-1]].end_ms - whole[ids[0]].start_ms) / 1000, 1))
+        for k, (ids, text) in enumerate(closing, 1)])
     got = _again(lambda: CutAgent().run_cached(inp, ctx.models, ctx.store))
     made: list = []
     for c in got.output.cuts:
@@ -655,9 +728,42 @@ def _cut(ctx: RunContext, req, clauses: Transcript, ask: SelectInput, clean, stu
             ids = [*made.pop().line_ids, *ids]
         made.append(Quote(seq=len(made) + 1, asset_id=clauses.asset_id, line_ids=ids, text="".join(by_i[i].text for i in ids),
                           role="middle", point=c.fact or "卖点"))
-    made = [q.model_copy(update={"role": "opening" if n == 0 else "ending" if n == len(made) - 1 else "middle"})
+    if got.output.ending:
+        ids, text = closing[got.output.ending - 1]
+        made.append(Quote(seq=len(made) + 1, asset_id=clauses.asset_id, line_ids=list(ids), text=text, role="ending",
+                          point="结尾"))
+    made = _at_pauses(made, whole, clean, stuck)
+    made = [q.model_copy(update={"seq": n + 1, "role": "opening" if n == 0 else "ending" if n == len(made) - 1 else "middle"})
             for n, q in enumerate(made)]
     return got, QuoteList(product=req.product.name, quotes=made, polished=True), None, [], []
+
+
+LINE_MS = 8000  # a continuous piece longer than this is said in several lines, split where a sentence ends
+SENTENCE_GAP_MS = 450  # a pause this long between clauses: one sentence ended (shorter: she breathes inside one;
+                       # split there, 「这种 / 睫毛纱」 was heard as two half sentences, 2026-12-02)
+
+
+def _at_pauses(quotes: list, whole: dict, clean, stuck) -> list:
+    """The narration with every piece longer than LINE_MS split into lines where a sentence ends inside it (she stops
+    for SENTENCE_GAP_MS between two clauses): the sound runs on unbroken, and each line gets its own pictures and captions. Since
+    2026-12-02 a cut keeps whole sentences in her order, so one piece may run 20 s; a shot holds at most 12 pictures."""
+    starts, ends = clean[0] - set(stuck), clean[1] - set(stuck)
+    out = []
+    for q in quotes:
+        ids, cur = list(q.line_ids), []
+        for n, i in enumerate(ids):
+            cur.append(i)
+            nxt = ids[n + 1] if n + 1 < len(ids) else None
+            long = whole[i].end_ms - whole[cur[0]].start_ms >= LINE_MS
+            rest = whole[ids[-1]].end_ms - whole[nxt].start_ms if nxt is not None else 0
+            gap = whole[nxt].start_ms - whole[i].end_ms if nxt is not None else 0
+            if (nxt is not None and long and rest >= 1500 and i in ends and nxt in starts and nxt == i + 1
+                    and gap >= SENTENCE_GAP_MS):
+                out.append(q.model_copy(update={"line_ids": cur, "text": "".join(whole[k].text for k in cur)}))
+                cur = []
+        if cur:
+            out.append(q.model_copy(update={"line_ids": cur, "text": "".join(whole[k].text for k in cur)}))
+    return out
 
 
 def _clean_sounding(ctx: RunContext, clauses: Transcript, quotes):
@@ -672,6 +778,51 @@ def _clean_sounding(ctx: RunContext, clauses: Transcript, quotes):
 
 
 MAX_OPENINGS = 24
+MAX_ENDINGS = 16
+ENDING_MS = (800, 5000)
+
+
+def _endings(inp: SelectInput, clauses: Transcript, rows: list[dict], clean) -> list[tuple[list[int], str]]:
+    """Lines of this replay that could close the video: whole sentences of 0.8-5 s about this product, the product in
+    view, cut cleanly at both ends. Short ones first: the published endings are one or two short phrases."""
+    return [(ids, text) for _, ids, text, _ in sorted(_whole(inp, clauses, rows, clean, ENDING_MS), key=lambda x: x[0])]
+
+
+WIDE_MS = (800, 6000)
+WIDE_MOST = 40
+
+
+def _wide(inp: SelectInput, clauses: Transcript, rows: list[dict], clean) -> SelectInput | None:
+    """One more passage to cut from: the best whole sentences about the product from anywhere in the replay, in the
+    order she said them. Where she talks about it chattily everywhere, no one sitting has enough clean, informative
+    lines (2026-12-02, 红蔷迷梦); the judge weighs it against the sittings, flow included."""
+    found = _whole(inp, clauses, rows, clean, WIDE_MS)
+    found = sorted(found, key=lambda x: (x[3].get("voice") == "good", x[3].get("picture") == "good"), reverse=True)
+    ids = {i for _, got, _, _ in found[:WIDE_MOST] for i in got}
+    lines = [c for c in inp.clauses if c.i in ids]
+    return _only(inp, lines) if len(found) >= 6 else None
+
+
+def _whole(inp: SelectInput, clauses: Transcript, rows: list[dict], clean, span) -> list[tuple]:
+    """(ms, clause ids, text, row) of the filed whole sentences about the product that can be used as they are and
+    cut cleanly at both ends, `span` ms long."""
+    r, out = inp.rules, []
+    offered = {c.i for c in inp.clauses}
+    by_i = {c.i: c for c in clauses.lines}
+    for row in rows:
+        if not row.get("complete") or row.get("usage") != "as_is" or row.get("picture") == "bad":
+            continue
+        ids = [c.i for c in clauses.lines if min(c.end_ms, row["end_ms"]) - max(c.start_ms, row["start_ms"])
+               > 0.6 * (c.end_ms - c.start_ms)]
+        if not ids or any(i in inp.risky or i not in offered for i in ids) or ids != list(range(ids[0], ids[-1] + 1)):
+            continue
+        text, ms = "".join(by_i[i].text for i in ids), by_i[ids[-1]].end_ms - by_i[ids[0]].start_ms
+        if not span[0] <= ms <= span[1] or ids[0] not in clean[0] or ids[-1] not in clean[1]:
+            continue
+        if any(w in text for w in r.banned_words):
+            continue
+        out.append((ms, ids, text, row))
+    return out
 
 
 def _openings(ctx: RunContext, inp: SelectInput, clauses: Transcript, rows: list[dict], clean) -> list[tuple[list[int], str]]:

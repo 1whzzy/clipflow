@@ -66,7 +66,8 @@ class ScriptInput(Part):
 
 
 class RunOptions(Part):
-    target_ms: tuple[Ms, Ms] = (17_000, 30_000)  # the published videos: 13-30 s, 19 in the middle
+    target_ms: tuple[Ms, Ms] = (34_000, 40_000)  # about 35 s, the business asked on 2026-12-02 (the published
+    # reference videos run 13-30 s, 19 in the middle; ours came out at 15-18 s and were too short)
     max_shots: int = 12
     confirm_plan: bool = True  # pause for a human to confirm the plan (can be turned off)
     allow_substitute: bool = False  # may use footage of another color when the right one is missing

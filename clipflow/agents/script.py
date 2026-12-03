@@ -133,7 +133,7 @@ class SelectQuotesAgent(Agent[SelectInput, SelectAnswer]):
     prompt_id = "select_quotes"
     input_model = SelectInput
     output_model = SelectAnswer
-    tier = "creative"
+    tier = "pick"
     text_fields = {"clauses": clause_text}
     # 452 frame tags were 21,800 characters of a 温润素言 pick, six times the anchor's words: the model now
     # gets one word per clause (what the picture shows while it is said); code keeps the tags
@@ -335,7 +335,28 @@ class ScriptTaskInput(BaseModel):
     script: ScriptInput
     focus: list[str] = []
     max_line_chars: int = 40
+    target_ms: tuple[Ms, Ms] = (34_000, 40_000)  # the job's length; v1 of the prompt said 35-50 s whatever it asked
+    chars_per_minute: int = 235  # the voice-over's pace with its pauses (measured 2026-12-03), to estimate a draft
     rework_notes: list[str] = []
+
+
+PAUSE_MARKS = "，。！？；：、,.!?;:…—"
+
+
+def mid_phrase_breaks(text: str, lines: list[str]) -> list[int]:
+    """The seqs of lines (all but the last) that end where the original text has no punctuation: a final
+    script split in the middle of a phrase reads as half a sentence, a pause, then the other half."""
+    out, at = [], 0
+    chars = [(i, ch) for i, ch in enumerate(text) if _norm(ch)]
+    for k, line in enumerate(lines[:-1], start=1):
+        at += len(_norm(line))
+        if not 0 < at <= len(chars):
+            break
+        end = chars[at - 1][0]
+        nxt = chars[at][0] if at < len(chars) else len(text)
+        if not any(ch in PAUSE_MARKS for ch in text[end + 1:nxt]):
+            out.append(k)
+    return out
 
 
 class ScriptAnswer(BaseModel):
@@ -370,6 +391,14 @@ class PrepareScriptAgent(Agent[ScriptTaskInput, ScriptAnswer]):
             problems.append(f"这些句子超过 {inp.max_line_chars} 字，请再拆开：{long}")
         if out.lines[0].role != "opening" or out.lines[-1].role != "ending":
             problems.append("第一句必须是 opening，最后一句必须是 ending")
+        if inp.script.status == "final" and (half := mid_phrase_breaks(inp.script.text, [ln.text for ln in out.lines])):
+            problems.append(f"这些句子在半句中间断开了，请改在标点处断：{half}")
+        if inp.script.status != "final":
+            ms = len(_norm("".join(ln.text for ln in out.lines))) * 60_000 // inp.chars_per_minute
+            lo, hi = inp.target_ms
+            if not lo <= ms <= hi * 1.05:  # 0.9 x lo let a 31 s draft through for 34-40 s
+                problems.append(f"按每分钟 {inp.chars_per_minute} 字估算约 {ms / 1000:.0f} 秒，"
+                                f"要求 {lo / 1000:.0f}–{hi / 1000:.0f} 秒：请增删内容")
         return problems
 
 

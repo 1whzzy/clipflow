@@ -56,8 +56,21 @@ class FrameSampler(Protocol):
 
 class TTS(Protocol):
     def speak(self, run_id: str, lines: list[ScriptLine], voice: str | None) -> list[AudioItem]:
-        """One clip per line; the real durations go back into the Plan."""
+        """One clip per line, from the first word to the end of the pause after it (pause_after): the
+        lines are laid end to end, so these pauses are the voice-over's only breaths between lines."""
         ...
+
+
+def pause_after(text: str) -> int:
+    """The pause after a line of voice-over, by how it ends: a comma runs on, a full stop breathes, a question or
+    an exclamation lets it land. The engine's own silence was the same 0.8 s after every line (2026-12-03), so
+    the voice-over read like a list of separate sentences."""
+    end = text.rstrip()[-1:] if text.strip() else ""
+    if end in "，,、；;：:—":
+        return 180
+    if end in "？?！!":
+        return 420
+    return 340
 
 
 class Renderer(Protocol):

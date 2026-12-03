@@ -86,7 +86,10 @@ def serve(name: str) -> None:
                 jobs = json.loads(line)["jobs"]
                 audio = read_audio(jobs)
                 model = model or loading.result()
-                answer = {"out": check_all(model, jobs, audio)}
+                # one Whisper job on the GPU at a time, machine-wide: three videos listening at once filled the
+                # 16 GB card and made every step about ten times slower (2026-12-02)
+                with common.gpu_slot("edge check"):
+                    answer = {"out": check_all(model, jobs, audio)}
             except Exception as e:  # noqa: BLE001
                 answer = {"error": f"{type(e).__name__}: {e}"[:300]}
             answers.write(json.dumps(answer) + "\n")

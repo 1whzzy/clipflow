@@ -1,7 +1,7 @@
 ---
 prompt_id: titles
 version: 1
-tier: creative
+tier: check
 owner: AI 项目组
 eval_set: titles_golden（真实采纳的标题，待建）
 change: v1：新增。2026-12-01 评审：标题不抓人、有的和视频无关。改为定稿之后再写，写不出好的就不要标题。

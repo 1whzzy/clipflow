@@ -22,6 +22,7 @@ from .captions import CaptionAgent
 from .compliance import ComplianceAgent
 from .cut import CutAgent
 from .feedback import FeedbackAgent
+from .detail import DetailAgent
 from .judge import JudgeAgent, ReviewAgent
 from .locate import LocateAgent
 from .polish import PolishAgent
@@ -35,7 +36,7 @@ from .vision import VisionAgent
 # business agent → its task classes (脚本生成 has one task per mode)
 AGENTS: dict[str, tuple[type[Agent], ...]] = {
     "商品定位": (LocateAgent, SentenceAgent),
-    "画面理解": (VisionAgent,),
+    "画面理解": (VisionAgent, DetailAgent),
     "脚本生成": (SelectQuotesAgent, PolishAgent, PrepareScriptAgent, CaptionAgent, BreaksAgent, JudgeAgent, ReviewAgent,
              TitleAgent, TitleJudgeAgent, CutAgent),
     "卖点匹配": (SellingAgent,),
@@ -46,7 +47,7 @@ AGENTS: dict[str, tuple[type[Agent], ...]] = {
 }
 
 __all__ = [
-    "AGENTS", "Agent", "AgentFailed", "AgentResult", "AssetAgent", "Attempt", "BreaksAgent", "CaptionAgent", "ComplianceAgent", "CutAgent",
+    "AGENTS", "Agent", "AgentFailed", "AgentResult", "AssetAgent", "Attempt", "BreaksAgent", "CaptionAgent", "ComplianceAgent", "CutAgent", "DetailAgent",
     "FeedbackAgent", "JudgeAgent", "ReviewAgent",
     "LocateAgent", "PolishAgent", "PrepareScriptAgent", "SelectQuotesAgent", "SellingAgent", "SentenceAgent", "StoryboardAgent", "TitleAgent", "TitleJudgeAgent", "VisionAgent",
 ]

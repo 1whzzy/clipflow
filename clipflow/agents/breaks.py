@@ -43,7 +43,7 @@ class BreaksAgent(Agent[BreaksInput, BreaksAnswer]):
     prompt_id = "breaks"
     input_model = BreaksInput
     output_model = BreaksAnswer
-    tier = "reasoning"
+    tier = "check"
     max_attempts = 2
 
     def check(self, inp, out):

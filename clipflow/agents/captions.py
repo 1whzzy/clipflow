@@ -66,7 +66,7 @@ class CaptionAgent(Agent[CaptionInput, CaptionAnswer]):
     prompt_id = "captions"
     input_model = CaptionInput
     output_model = CaptionAnswer
-    tier = "fast"
+    tier = "check"
     max_attempts = 3
 
     def quality(self, inp, out):

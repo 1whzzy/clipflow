@@ -1,7 +1,7 @@
 ---
 prompt_id: captions
 version: 3
-tier: fast
+tier: check
 owner: AI 项目组
 eval_set: captions_golden（人工校对过的字幕，待建）
 change: v3：一段字幕说一个完整的意思，不拆词组（“那 / 种包包”“毛 / 球的围巾”）；画面也按这里的分段切换。v2：同时给出字幕在屏幕上的分段（cues）。转写常常没有标点，按字数平均切会把词切开（“长度很 / 大它是”）。v1：新增，改语音识别的错别字。

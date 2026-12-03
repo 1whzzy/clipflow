@@ -16,6 +16,11 @@ from .cutout import frame_effect
 SPEED_MAX = 1.38  # 22 fps played at 30
 VOICE_AF = ("highpass=f=85:p=2,highpass=f=85:p=2,afftdn=nr=9:nf=-38:tn=1,equalizer=f=250:t=q:w=1:g=-1.5,"
             "equalizer=f=3200:t=q:w=1:g=2,deesser=i=0.15")
+# a synthetic voice-over: its peaks stood 18 dB over its loudness, so the loudness pass could only raise it to -14.6
+# LUFS before the peaks hit the ceiling, and every material-mode video failed the -12 target (2026-12-03). Held
+# evenly instead, it lands at -12.1.
+VOICEOVER_AF = ("highpass=f=80,acompressor=threshold=-32dB:ratio=8:attack=0.5:release=60:knee=4:makeup=3,"
+                "alimiter=limit=0.2:attack=0.5:release=15:level=false")
 SR = 48000
 JOIN_MS = 20
 LEVEL = 0.1  # RMS of her speech in every line
@@ -241,10 +246,13 @@ def voice_track(audio: list, total_ms: int, ffmpeg: str, path_of, vad) -> np.nda
     clips = []
     for r in runs:
         lead = min(half, r["in"])
-        x = _pcm(ffmpeg, path_of(r["asset"]), r["in"] - lead, r["out"] - r["in"] + lead + half, VOICE_AF if r["live"] else "")
+        x = _pcm(ffmpeg, path_of(r["asset"]), r["in"] - lead, r["out"] - r["in"] + lead + half, VOICE_AF if r["live"] else VOICEOVER_AF)
         clips.append((r, lead, x))
-    for line in {r["line"] for r, _, _ in clips}:  # one level for every line
-        xs = [x for r, _, x in clips if r["line"] == line]
+    def level_group(r):  # her lines: one level each (the room and her distance change); a voice-over: one
+        return r["line"] if r["live"] else "voice"  # level for the whole video, or the volume jumps between lines
+
+    for line in {level_group(r) for r, _, _ in clips}:
+        xs = [x for r, _, x in clips if level_group(r) == line]
         rms = _speech_rms(np.concatenate(xs), vad)
         for x in xs:
             x *= float(np.clip(LEVEL / rms, 0.1, 12)) if rms > 1e-5 else 1.0

@@ -1,7 +1,7 @@
 ---
 prompt_id: title_judge
 version: 1
-tier: reasoning
+tier: check
 owner: AI 项目组
 eval_set: title_judge_golden（人工打分的标题，待建）
 change: v1：新增。写标题的和打分的分开；不够好就不要标题。

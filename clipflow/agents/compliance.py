@@ -46,7 +46,7 @@ class ComplianceAgent(Agent[ComplianceInput, ComplianceAnswer]):
     prompt_id = "compliance"
     input_model = ComplianceInput
     output_model = ComplianceAnswer
-    tier = "reasoning"
+    tier = "check"
 
     def check(self, inp, out):
         seqs = {s.seq for s in inp.shots}

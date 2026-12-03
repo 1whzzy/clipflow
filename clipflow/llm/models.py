@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 from ..settings import Settings
 
-Tier = Literal["reasoning", "creative", "fast", "routine", "vision"]
+Tier = Literal["reasoning", "creative", "fast", "routine", "vision", "check", "pick"]
 
 # From the V2.0 tech plan, table 7. `vision` uses LLM_VISION_MODEL (a model that accepts images); `routine`
 # (matching points, laying out shots: nothing a viewer hears or reads) LLM_ROUTINE_MODEL when one is set.
@@ -28,6 +28,14 @@ TIERS: dict[Tier, dict] = {
     "fast": {"temperature": 0.1, "timeout": 60},
     "routine": {"temperature": 0.2, "timeout": 120},
     "vision": {"temperature": 0.1, "timeout": 120},
+    # the checks after the lines are chosen (compliance, captions, breaks, the final read, titles): LLM_CHECK_MODEL.
+    # On the real calls of 2026-12-02 gpt-6.2-astra took 20-40 s each whatever its reasoning effort, gpt-6.2-sol at
+    # effort low 8-17 s with the same findings (scratchpad bench, 红蔷迷梦)
+    "check": {"temperature": 0.2, "timeout": 90},
+    # cutting the passage, judging the versions, polishing and picking lines: LLM_PICK_MODEL. On gpt-6.2-sol at effort
+    # low 红蔷迷梦 took 375 s and 一帘竹吟 234 s, against 565 s and 472 s on gpt-6.2-astra, with narrations as good
+    # (2026-12-02). Finding the product (locate) stays on LLM_MODEL.
+    "pick": {"temperature": 0.2, "timeout": 120},
 }
 
 
@@ -126,17 +134,19 @@ class ChatModel:
     name: str
     tier: Tier
     settings: Settings = field(repr=False)
+    effort: str = ""  # reasoning_effort for the relay ("low", "none", ...); empty: the model's own default
 
     def _client(self):
         from langchain_openai import ChatOpenAI  # imported here so tests and graph drawing need no endpoint
 
         cfg = TIERS[self.tier]
-        key = (self.name, self.tier, self.settings.llm_base_url, self.settings.llm_api_key)
+        key = (self.name, self.tier, self.effort, self.settings.llm_base_url, self.settings.llm_api_key)
         with _clients_lock:
             if key not in _clients:
                 _clients[key] = ChatOpenAI(
                     model=self.name, base_url=f"{self.settings.llm_base_url}/v1", api_key=self.settings.llm_api_key,
                     temperature=cfg["temperature"], timeout=cfg["timeout"], max_retries=0,
+                    **({"reasoning_effort": self.effort} if self.effort else {}),
                 )
             return _clients[key]
 
@@ -212,6 +222,8 @@ class RelayModels:
     def get(self, tier: Tier) -> StructuredModel:
         if not self.settings.llm_base_url or not self.settings.llm_api_key:
             raise RuntimeError("LLM_BASE_URL / LLM_API_KEY missing from .env")
-        name = {"vision": self.settings.llm_vision_model,
-                "routine": self.settings.llm_routine_model}.get(tier) or self.settings.llm_model
-        return ChatModel(name=name, tier=tier, settings=self.settings)
+        name = {"vision": self.settings.llm_vision_model, "routine": self.settings.llm_routine_model,
+                "check": self.settings.llm_check_model, "pick": self.settings.llm_pick_model}.get(tier) or self.settings.llm_model
+        effort = {"check": self.settings.llm_check_effort, "routine": self.settings.llm_check_effort,
+                  "pick": self.settings.llm_pick_effort}.get(tier, "")
+        return ChatModel(name=name, tier=tier, settings=self.settings, effort=effort)

@@ -81,7 +81,7 @@ class PolishAgent(Agent[PolishInput, PolishAnswer]):
     prompt_id = "polish"
     input_model = PolishInput
     output_model = PolishAnswer
-    tier = "reasoning"
+    tier = "pick"
     max_attempts = 2
 
     # 2026-12-01: asked again in 8 of 8 runs, fixed in none (there is nothing better to start on)

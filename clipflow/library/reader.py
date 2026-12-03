@@ -59,7 +59,8 @@ class PostgresLibrary:
             color = next((c for c in colors if s["color"] and _same_color(s["color"], c)), s["color"])
             out.append((s["path"], AssetRange(start_ms=s["start_ms"], end_ms=s["end_ms"], shot_type=s["shot_type"],
                                               color=color, quality=s["quality"], confirmed=s["confirmed"])))
-        return out
+        usable = [(p, r) for p, r in out if r.quality != "bad"]  # footage filed as bad only when nothing else is
+        return usable or out
 
     def reference_images(self, product: str) -> list[str]:
         """Frames where ingestion saw this very product clearly."""

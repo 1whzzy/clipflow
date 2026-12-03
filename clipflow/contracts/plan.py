@@ -105,7 +105,8 @@ class Shot(Part):
     # more pictures after `clip`, in order, under the same words: a long line covered by several short
     # cutaways (the anchor full-length in the coat is never on screen for 7 s in one go); a line split
     # into 1-3 s beats has one picture per beat (match_assets, beat_pictures)
-    cutaways: list[ClipRef] = Field(default=[], max_length=12)
+    cutaways: list[ClipRef] = Field(default=[], max_length=20)  # 20: a 25 s stretch of her talk in 1.2 s beats
+    try_on_ms: Ms = 0  # its first pictures, this long, are the opening's montage of the product worn (plan.try_on_opening)
     speech: Speech | None = None  # the words' audio; kept when a product shot covers the picture
     alternates: list[ClipRef] = Field(default=[], max_length=3)
     transition: Literal["cut", "fade"] = "cut"

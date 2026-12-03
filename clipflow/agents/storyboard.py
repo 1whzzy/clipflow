@@ -32,6 +32,7 @@ class StoryboardInput(BaseModel):
     selling: SellingPoints
     target_ms: tuple[Ms, Ms]
     max_same_in_a_row: int = 2
+    footage_types: list[ShotType] = []  # material mode: the only kinds of picture there is footage of
     plan_version: int = 1
     rework_notes: list[str] = []  # findings from auto_review when this is a rework
 
@@ -40,8 +41,9 @@ class ShotAnswer(BaseModel):
     seq: int = Field(description="the item seq this shot carries")
     purpose: Purpose
     shot_type: ShotType = Field(description="the picture this line needs")
-    text_effect: str = Field("", description="on-screen emphasis, e.g. 卖点关键词加粗弹跳：显瘦")
-    transition: Literal["cut", "fade"] = "cut"
+    # not asked for since storyboard v2: nothing renders them yet (every join is a cut, captions are plain)
+    text_effect: str = Field("", description="unused: leave empty")
+    transition: Literal["cut", "fade"] = Field("cut", description="unused: leave cut")
 
 
 class StoryboardAnswer(BaseModel):
@@ -75,6 +77,10 @@ class StoryboardAgent(Agent[StoryboardInput, StoryboardAnswer]):
             problems.append("首镜 purpose 必须是 hook")
         if out.shots[-1].purpose not in ("cta", "ending"):
             problems.append("末镜 purpose 必须是 cta 或 ending")
+        if inp.footage_types and (none := [s.seq for s in out.shots if s.shot_type not in inp.footage_types]):
+            problems.append(f"镜头 {none} 的画面类型没有素材，只能从 footage_types 里选：{inp.footage_types}")
+        if inp.footage_types and len(inp.footage_types) < 2:
+            return problems  # one kind of footage: it can't alternate
         run, prev = 0, None
         for s in out.shots:
             run = run + 1 if s.shot_type == prev else 1

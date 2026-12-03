@@ -89,7 +89,7 @@ def make_timeline(plan: Plan, req: RunRequest, version: int, cue_chars: int = 16
             last = off + length == shot.duration_ms
             video.append(VideoItem(shot_seq=shot.seq, asset_id=clip.asset_id if clip else MISSING,
                                    in_ms=clip.in_ms if clip else 0, out_ms=(clip.in_ms if clip else 0) + length,
-                                   at_ms=at + off, room_ms=clip.room_ms if clip else 0))
+                                   at_ms=at + off, room_ms=clip.room_ms if clip else 0, montage=off < shot.try_on_ms))
             if shot.speech:  # live: the anchor, even under a product shot; voice: TTS (material mode)
                 s = shot.speech
                 start = s.in_ms + off
@@ -157,10 +157,38 @@ def build_timeline(state: RunState, runtime: Runtime[RunContext]) -> dict:
         tl = tl.model_copy(update={"captions": [c.model_copy(update={"position": position}) for c in tl.captions]})
         tl = finish(tl, req.product, _pauses(ctx), getattr(ctx.frames, "face", None),
                     title=plan.title, accent=plan.title_accent, look=plan.title_look,
-                    chars=_characters(plan))
+                    chars=_characters(plan), details=_detail_finder(ctx, req.product))
         if plan.mode == "slice":
             tl = faster(tl, ctx.limits.tempo)
     return {"timeline": ctx.store.put("timeline", tl)}
+
+
+def _detail_finder(ctx: RunContext, product):
+    """[(asset, ms, word, line)] → [where that detail is in the frame, or None], from a vision model; None when the
+    frames can't be read here (no zoom frames then)."""
+    still = getattr(ctx.frames, "still", None)
+    if still is None:
+        return None
+
+    def find(asks):
+        from ..agents import AgentFailed
+        from ..agents.detail import DetailAgent, DetailInput
+
+        inputs, where = [], []
+        for asset, ms, word, line in asks:
+            try:
+                path = still(asset, ms)
+            except Exception:  # noqa: BLE001  an unreadable frame: no frame there
+                where.append(None)
+                continue
+            where.append(len(inputs))
+            inputs.append(DetailInput(product=product.name, category=product.category, detail=word, line=line,
+                                      path=path))
+        results = DetailAgent().run_many(inputs, ctx.models, ctx.store, max_workers=4)
+        return [None if k is None or isinstance(results[k], AgentFailed) or not results[k].output.found
+                else tuple(results[k].output.box) for k in where]
+
+    return find
 
 
 def _characters(plan: Plan) -> dict:

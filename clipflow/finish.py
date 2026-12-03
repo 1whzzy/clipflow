@@ -251,6 +251,91 @@ def finish_pictures(tl: Timeline, face=None) -> Timeline:
     return tl.model_copy(update={"video": out})
 
 
+# the details a zoom frame is for (docs/EDIT_STUDY.md §三): she names one over a picture of her
+DETAILS = ("袖口", "领口", "领子", "翻领", "立领", "毛领", "帽子", "帽檐", "下摆", "口袋", "拉链", "纽扣", "扣子", "腰头",
+           "腰带", "抽绳", "肩线", "裤脚", "门襟", "刺绣", "印花", "蕾丝", "开叉", "走线", "面料",
+           # necklines and the fabric itself (2026-12-02: 人间晚秋's 89% wool and 连帽 lines got no frame)
+           "连帽", "V领", "威领", "圆领", "高领", "绵羊毛", "羊毛", "羊绒", "驼绒", "毛呢", "灯芯绒", "丝绒", "针织")
+FRAMES = 2  # at most this many in one video
+FRAME_ASKS = 4
+MIN_FRAME_MS = 700
+MAX_FRAME_ZOOM = 1.6
+HELD = 0.35  # how much the detail's two boxes must overlap
+CAPTION_TOP = 0.72  # where a caption at the bottom starts, as a share of the height
+
+
+def detail_frames(tl: Timeline, find, busy=lambda text: False) -> Timeline:
+    """Where she names a detail over a picture of her, that part of the picture is held sharp inside a thin white
+    frame while the rest blurs. `find([(asset, ms, word, line)])` → [(left, top, right, bottom) as shares of the
+    frame, or None] for each. The framed part starts where her phrase starts, so no cut lands inside a phrase. Not on
+    a line `busy` says has its own graphic (the fabric's percentages: two graphics on one shot clash, 2026-12-02)."""
+    asks = []
+    for i, v in enumerate(tl.video):
+        if i == 0 or not v.live or v.speed != 1 or v.room_ms or v.frame or (asks and asks[-1][0] >= i - 1):
+            continue
+        end = v.at_ms + _len(v)
+        for c in tl.captions:
+            word = next((w for w in DETAILS if w in c.text), None)
+            if word and v.at_ms <= c.start_ms < end - MIN_FRAME_MS and not busy(c.text):
+                stop = next((d.start_ms for d in tl.captions if d.start_ms >= c.end_ms - 60), end)
+                stop = end if end - stop < 500 or stop - c.start_ms < MIN_FRAME_MS else stop
+                asks.append((i, c.start_ms, stop, word, c.text))
+                break
+        if len(asks) == FRAME_ASKS:
+            break
+    if not asks:
+        return tl
+    # asked twice, early and late in the framed part: she moves, and a frame left on her skirt after she turned is
+    # worse than none (2026-12-02, 下摆)
+    boxes = find([(tl.video[i].asset_id, tl.video[i].in_ms + a + (b - a) * k // 4 - tl.video[i].at_ms, w, line)
+                  for i, a, b, w, line in asks for k in (1, 3)])
+    held = [_held(boxes[2 * n], boxes[2 * n + 1]) for n in range(len(asks))]
+    chosen = [(ask, framed) for ask, box in zip(asks, held, strict=True) if (framed := frame_for(box))][:FRAMES]
+    video, captions = list(tl.video), list(tl.captions)
+    for (i, a, b, _, _), (z, focus, frame) in sorted(chosen, key=lambda x: -x[0][0]):
+        v = video[i]
+        parts = [v.model_copy(update={"out_ms": v.in_ms + a - v.at_ms})] if a - v.at_ms >= 1 else []
+        parts.append(v.model_copy(update={"at_ms": a, "in_ms": v.in_ms + a - v.at_ms, "out_ms": v.in_ms + b - v.at_ms,
+                                          "zoom": (z, round(z + 0.01, 3)), "focus": focus, "frame": frame,
+                                          "punch": False}))
+        if v.at_ms + _len(v) > b:
+            parts.append(v.model_copy(update={"at_ms": b, "in_ms": v.in_ms + b - v.at_ms, "punch": False}))
+        video[i:i + 1] = parts
+        if frame[1] + frame[3] / 2 > CAPTION_TOP:  # a low frame: her words go above it while it is there
+            captions = [c.model_copy(update={"position": "top"}) if a <= c.start_ms < b else c for c in captions]
+    return tl.model_copy(update={"video": video, "captions": captions})
+
+
+def _held(one, two) -> tuple[float, float, float, float] | None:
+    """Both boxes around the same place (it stayed in view): the two together; else None."""
+    if not one or not two:
+        return None
+    w = min(one[2], two[2]) - max(one[0], two[0])
+    h = min(one[3], two[3]) - max(one[1], two[1])
+    both = max(0.0, w) * max(0.0, h)
+    area = lambda b: (b[2] - b[0]) * (b[3] - b[1])  # noqa: E731
+    if both / (area(one) + area(two) - both) < HELD:
+        return None
+    return min(one[0], two[0]), min(one[1], two[1]), max(one[2], two[2]), max(one[3], two[3])
+
+
+def frame_for(box) -> tuple[float, tuple[float, float], tuple[float, float, float, float]] | None:
+    """(zoom, focus, the frame on the zoomed picture as centre x, y, width, height) for a detail found at `box`;
+    None when it is too small to read or too big to be a detail."""
+    if not box:
+        return None
+    left, top, right, bottom = box
+    w, h = right - left, bottom - top
+    if w < 0.08 or h < 0.05 or w > 0.75 or h > 0.6:
+        return None
+    cx, cy = (left + right) / 2, (top + bottom) / 2
+    z = max(1.0, min(0.5 / w, 0.45 / h, MAX_FRAME_ZOOM))
+    x0 = min(max(cx - 0.5 / z, 0.0), 1 - 1 / z)
+    y0 = min(max(cy - 0.5 / z, 0.0), 1 - 1 / z)
+    frame = ((cx - x0) * z, (cy - y0) * z, min(w * z + 0.04, 0.9), min(h * z + 0.03, 0.7))
+    return round(z, 3), (round(cx, 3), round(cy, 3)), tuple(round(x, 3) for x in frame)
+
+
 def _centre(box, z: float) -> tuple[float, float]:
     """Where to centre a zoom so that her face stays in the upper part with room above her head."""
     if box is None:
@@ -359,12 +444,14 @@ def overlays(tl: Timeline, product: Product, opening_ms: int, title: str = "", a
 # ---- all of it ------------------------------------------------------------------------------------
 
 def finish(tl: Timeline, product: Product, pauses=None, face=None, title: str = "", chars: dict | None = None,
-           accent: str = "", look: str = "") -> Timeline:
+           accent: str = "", look: str = "", details=None) -> Timeline:
     if pauses:
         tl = tighten(tl, cuts_for(tl, pauses, chars))
     tl = tl.model_copy(update={"captions": [c.model_copy(update={"text": with_percent(c.text, product)})
                                             for c in tl.captions]})
     tl = finish_pictures(tl, face)
+    if details:
+        tl = detail_frames(tl, details, busy=lambda text: bool(percent_labels(text, product)))
     opening = next((v.at_ms for v in tl.video if v.at_ms >= 1000), 1800)
     if tl.video[0].live:  # not the same opening move on every video: push in, pull out, or hold after a settle
         first = tl.video[0]
@@ -417,6 +504,8 @@ def bar_problems(tl: Timeline, bar) -> list[tuple[str, int | None, str]]:
         if splits_phrase(a.text, b.text) and not _joined(tl, b.start_ms):
             out.append(("phrase_split", b.start_ms, f"字幕「{a.text} / {b.text}」把一句话断开了"))
     for v in tl.video[1:]:
+        if v.montage:  # the try-on opening cuts on its own beat, as the editors' do
+            continue
         if tl.captions and min(abs(v.at_ms - c.start_ms) for c in tl.captions) > CUT_OFF_MS:
             out.append(("phrase_cut", v.at_ms, f"{v.at_ms / 1000:.1f} 秒处画面在半句话里切换"))
     for c in tl.captions:
@@ -444,4 +533,6 @@ def faster(tl: Timeline, s: float) -> Timeline:
     return tl.model_copy(update={
         "tempo": s, "video": video, "audio": [a.model_copy(update={"at_ms": at(a.at_ms)}) for a in tl.audio],
         "captions": [c.model_copy(update={"start_ms": at(c.start_ms), "end_ms": at(c.end_ms)}) for c in tl.captions],
-        "overlays": [o.model_copy(update={"start_ms": at(o.start_ms), "end_ms": at(o.end_ms)}) for o in tl.overlays]})
+        "overlays": [o.model_copy(update={"start_ms": at(o.start_ms), "end_ms": at(o.end_ms)}) for o in tl.overlays],
+        "cutouts": [c.model_copy(update={"at_ms": at(c.at_ms), "end_ms": at(c.end_ms), "speed": c.speed * s})
+                    for c in tl.cutouts]})

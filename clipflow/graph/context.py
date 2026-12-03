@@ -25,7 +25,10 @@ class Limits:
     locate_overlap_lines: int = 30  # neighbouring chunks share this many lines (about a minute of speech)
     phrases: bool = True  # cut in phrases from one short passage, as the published videos are (docs/EDIT_STUDY.md)
     tempo: float = 1.25  # her pace in the finished video (the published ones: 1.2-1.35)
-    versions: int = 5  # complete narrations made side by side, the best of which is used (1: just one)
+    versions: int = 3  # complete narrations made side by side, the best of which is used (1: just one); 5 until
+                       # 2026-12-02: every version is a cut call and is listened to, and the videos took too long
+    try_on_opening: bool = True  # the first 3 s show the product worn under the hook, as the shop's editors open
+                                 # (2026-12-02); off, or nothing of it worn found: the opening starts on her
     two_picks: bool = True  # ask for two picks at once instead of a second one after the first falls short: one
                             # model call more per video when the first is fine, 20-80 s less when it isn't
     # Speed (target: P95 of 45 s for a standard clip, 2026-11-28)
