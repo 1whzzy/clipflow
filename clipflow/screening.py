@@ -47,6 +47,8 @@ def screen(models, store, product: Product, texts: list[str], concurrency: int =
             continue
         found: dict[str, list[LlmFinding]] = {t: [] for t in chunk}
         for f in result.output.findings:
+            if not 1 <= f.seq <= len(chunk):  # a line number that wasn't sent (F-02): drop it, keep the batch
+                continue
             found[chunk[f.seq - 1]].append(f)
         for t, fs in found.items():
             store.put_cached(_key(product, t), {"findings": [f.model_dump(mode="json") for f in fs]})

@@ -60,6 +60,16 @@ def _ms(seconds: float) -> int:
 
 # ---- ASR ----------------------------------------------------------------------------------------
 
+def _still_png(path: Path, piece) -> None:
+    """A cut-out (bgr picture, 0..1 alpha) as a transparent PNG for the final pass."""
+    import cv2
+    import numpy as np
+
+    pic, alpha = piece
+    rgba = np.dstack([pic, np.clip(alpha * 255, 0, 255).astype(np.uint8)])
+    path.write_bytes(cv2.imencode(".png", rgba)[1].tobytes())
+
+
 class Listener:
     """The listening check's process (pilot/scripts/edge_check.py --serve), started when first needed and kept:
     loading its recognizer took as long as listening. It frees the GPU by itself when idle for a few minutes."""
@@ -302,7 +312,8 @@ class PilotASR:
         return start_ms + int(np.argmin(energy)) * 10 + 5
 
 
-EDGE_VERSION = 10  # of clipflow/edges.py and edge_check.py: a change there asks again
+EDGE_VERSION = 12  # of clipflow/edges.py and edge_check.py: a change there asks again (11: long lines heard whole;
+# 12: 哇 a filler, a lost 然后/所以 at a line's start no fault)
 _vad = None
 
 
@@ -365,6 +376,12 @@ class PilotFrames:
             fut.set_exception(e)
             raise
 
+    def outfit_spans(self, asset_id: str) -> list[tuple[int, int]]:
+        """Where she wears the same outfit (clipflow/outfits.py), worked out once per file."""
+        from ..outfits import outfit_spans
+
+        return [tuple(x) for x in self._once(("outfits", asset_id), lambda video: outfit_spans(video, common.ffmpeg_bin()))]
+
     def look_ahead(self, asset_id: str, windows: list[tuple[int, int, int | None]]) -> None:
         """Work out `absent` for these in the background: matching the footage asks for dozens, one by one."""
         from concurrent.futures import ThreadPoolExecutor
@@ -388,6 +405,30 @@ class PilotFrames:
         except Exception:  # noqa: BLE001  (no OpenCV, unreadable frame: framed on the middle)
             return None
         return tuple(box) if box else None
+
+    def full_length(self, asset_id: str, start_ms: int, end_ms: int) -> list[tuple[int, int]]:
+        """[(start_ms, end_ms)] where she is seen full length in this stretch of the replay: standing back from the
+        camera, her face small, for at least two seconds running. The shop's editors open on such shots of the
+        product worn; the frame tags (one every 2 s, and only near the lines) hardly ever catch them (2026-12-03:
+        2-4 % of tags full length, while 8 runs of her full length in the coat were in 15 minutes of 人间晚秋)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def one(chunk: int) -> list[int]:
+            try:
+                return self._once(("full", asset_id, chunk), lambda video: _full_length_seconds(video, chunk))
+            except Exception:  # noqa: BLE001  not measured: none found
+                return []
+
+        chunks = list(range(start_ms // FULL_CHUNK_MS, (end_ms - 1) // FULL_CHUNK_MS + 1))
+        with ThreadPoolExecutor(max_workers=max(1, min(4, len(chunks)))) as pool:
+            seen = [t for got in pool.map(one, chunks) for t in got]
+        runs: list[list[int]] = []
+        for t in sorted(x for x in seen if start_ms <= x < end_ms):
+            if runs and t - runs[-1][-1] <= 1000:
+                runs[-1].append(t)
+            else:
+                runs.append([t])
+        return [(r[0], r[-1] + 1000) for r in runs if len(r) >= FULL_LEAST_S]
 
     def clear(self, asset_id: str, at_ms: int) -> bool:
         """Is the picture clear from here on for the opening's first moment? Against how sharp this part of the replay
@@ -439,6 +480,30 @@ PRESENCE_FPS = 4
 ABSENT_MS = 1250  # shorter gaps are a turn or a lean
 _local = threading.local()  # OpenCV's detectors are not safe to share between threads:
 # shared, the parallel checks of one plan failed at random and a bend-out was kept (2026-11-28)
+
+
+FULL_CHUNK_MS = 300_000  # the replay is looked at for full-length moments in stretches this long, once each
+FULL_FACE = 0.15  # her face narrower than this share of the frame: she stands back, seen head to foot (up close: 0.3)
+FULL_LEAST_S = 2  # seconds running
+
+
+def _full_length_seconds(video: Path, chunk: int) -> list[int]:
+    """The seconds (ms) of this stretch where a face is found and is small: one frame a second."""
+    import cv2
+    import numpy as np
+
+    w, h = 360, 640
+    start = chunk * FULL_CHUNK_MS
+    raw = subprocess.run([common.ffmpeg_bin(), "-v", "error", "-ss", f"{start / 1000:.3f}", "-t", f"{FULL_CHUNK_MS / 1000:.3f}",
+                          "-i", str(video), "-vf", f"fps=1,scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                         capture_output=True).stdout
+    front, side, _ = _presence_detectors()
+    out = []
+    for k, g in enumerate(np.frombuffer(raw, np.uint8)[:len(raw) // (w * h) * w * h].reshape(-1, h, w)):
+        faces = [b for d in (front, side) for b in d.detectMultiScale(g, 1.1, 5, minSize=(16, 16)) if b[1] < h * 0.5]
+        if faces and 0 < max(b[2] for b in faces) / w < FULL_FACE:
+            out.append(start + k * 1000)
+    return out
 
 
 def _presence_detectors():
@@ -655,6 +720,23 @@ class NoCases:
 
 # ---- rendering ------------------------------------------------------------------------------------
 
+FONTS = ROOT / "assets" / "fonts"  # fonts that don't ship with Windows (the host tag's), used by name in the .ass
+
+
+def _subtitles(folder: Path) -> str:
+    """The subtitle filter, with the project's own fonts beside it when there are any (copied in: the render folder is
+    a temporary one, on another drive than the project)."""
+    found = [f for f in FONTS.glob("*") if f.suffix.lower() in (".ttf", ".otf", ".ttc")] if FONTS.is_dir() else []
+    if not found:
+        return "subtitles=captions.ass"
+    import shutil
+
+    (folder / "fonts").mkdir(exist_ok=True)
+    for f in found:
+        shutil.copy2(f, folder / "fonts" / f.name)
+    return "subtitles=captions.ass:fontsdir=fonts"
+
+
 def _run(cmd: list, cwd=None) -> None:
     r = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
@@ -731,6 +813,27 @@ def _loudness(path: Path, af: str) -> dict | None:
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", r.stderr, re.S)
     return json.loads(m.group(0)) if m else None
+
+
+LEVEL_TRIES = 3  # measure-and-correct passes
+LEVEL_CLOSE = 0.4  # LU from the target that is close enough
+
+
+def _settle_level(path: Path, target: float) -> None:
+    """Bring `path` (in place) to `target` LUFS with plain gain under a peak limiter, measured after the limiter each
+    time. One unmeasured pass of at most 3 dB left a peaky voice at -14.4 LUFS, under the -12 ±1 the check asks
+    (风声若梦, 2026-12-03): the limiter took back part of the gain."""
+    tmp = path.with_name(path.stem + "_lv.wav")
+    for _ in range(LEVEL_TRIES):
+        m = _loudness(path, "loudnorm=I=-12:TP=-1.5:LRA=7:print_format=json")
+        if not m or not _finite(m.get("input_i")):
+            return
+        gain = target - float(m["input_i"])
+        if abs(gain) <= LEVEL_CLOSE:
+            return
+        _run([common.ffmpeg_bin(), "-loglevel", "error", "-y", "-i", path, "-af",
+              f"volume={max(-6.0, min(6.0, gain)):.2f}dB,alimiter=limit=0.82:level=false", "-c:a", "pcm_s16le", tmp])
+        tmp.replace(path)
 
 
 def _gate_voice(src: Path, dst: Path) -> bool:
@@ -849,7 +952,9 @@ class PilotRenderer:
 
         end = item.at_ms + frames * 1000 / FPS
         cutouts = [(c, seq) for c, seq in cutouts if c.at_ms < end and item.at_ms < c.end_ms]
-        over = [["cut-1", item.at_ms, c.model_dump()] for c, _ in cutouts]
+        from .cutout import CUTOUT_VERSION
+
+        over = [[f"cut-{CUTOUT_VERSION}", item.at_ms, c.model_dump()] for c, _ in cutouts]
         key = hashlib.sha256(json.dumps(["finish-2", frames, item.model_dump(exclude={"at_ms", "shot_seq", "out_ms"}),
                                          *over], sort_keys=True).encode()).hexdigest()[:16]
         out = self.cache / f"f{key}.mp4"
@@ -890,7 +995,7 @@ class PilotRenderer:
 
         import numpy as np
 
-        from .finish_render import SR, ass, at_tempo, voice_track
+        from .finish_render import SR, ass, at_tempo, daisy_png, mascot_overlay, voice_track
 
         if self.cache.exists():
             _sweep(self.cache)
@@ -904,6 +1009,10 @@ class PilotRenderer:
         work = list(zip(timeline.video, counts, strict=True))
         cost = [n * (2.5 if v.smooth == "interpolate" else 1.5 if not v.live else 1) for v, n in work]
         cutouts = self._cutouts(timeline)
+        # a still (the outfit sticker) goes on in the final pass, once, as one picture: pasted frame by frame into
+        # every part it took render from ~20 s to ~130 s and kept no part reusable (2026-12-07)
+        stills = [(c, seq) for c, seq in cutouts if getattr(c, "still", False)]
+        cutouts = [(c, seq) for c, seq in cutouts if not getattr(c, "still", False)]
         with ThreadPoolExecutor(max_workers=1) as pool:
             s = timeline.tempo  # put together at her own pace, then sped up as a whole
             sound = pool.submit(voice_track, [a.model_copy(update={"at_ms": round(a.at_ms * s)}) for a in timeline.audio],
@@ -934,17 +1043,43 @@ class PilotRenderer:
             # loudnorm lands up to 1 LU low where it limits peaks: the rest by plain gain, peaks held
             _run([common.ffmpeg_bin(), "-loglevel", "error", "-y", "-i", folder / "voice.wav", "-af", af, "-ar", "48000",
                   "-c:a", "pcm_s16le", folder / "level.wav"])
-            m = _loudness(folder / "level.wav", "loudnorm=I=-12:TP=-1.5:LRA=7:print_format=json")
-            gain = timeline.canvas.lufs - float(m["input_i"]) if m and _finite(m.get("input_i")) else 0.0
-            af = f"volume={max(-3.0, min(3.0, gain)):.2f}dB,alimiter=limit=0.82:level=false"
-            vf = f"tpad=stop_mode=clone:stop_duration={hold:.3f},subtitles=captions.ass"
+            _settle_level(folder / "level.wav", timeline.canvas.lufs)
+            from .music import pick, tracks, with_bed
+
+            track = pick(timeline.run_id, tracks())  # the shop's licensed music, when there is any (workers/music.py)
+            if track is not None:
+                with_bed(common.ffmpeg_bin(), folder / "level.wav", track, total, timeline.canvas.lufs, folder / "mix.wav")
+                (folder / "mix.wav").replace(folder / "level.wav")
+                _settle_level(folder / "level.wav", timeline.canvas.lufs)
+            af = "anull"
+            vf = f"tpad=stop_mode=clone:stop_duration={hold:.3f},{_subtitles(folder)}"
             if fade:
                 vf += f",fade=t=out:st={total - fade:.3f}:d={fade:.3f}"
                 af += f",afade=t=out:st={total - fade:.3f}:d={fade:.3f}"
             _sweep(out_dir)
+            inputs, picture = [], ["-map", "0:v", "-vf", vf + ",format=yuv420p"]
+            moving = mascot_overlay(timeline, total)
+            if moving or stills:  # the daisy walking along the bottom, the sticker; faded out with the rest at the end
+                before, _, after = vf.partition(",fade=")
+                graph, cur, n = f"[0:v]{before}[b]", "b", 2
+                if moving:
+                    daisy_png(folder / "daisy.png", next(o.size for o in timeline.overlays if o.kind == "progress") * 2)
+                    inputs += ["-loop", "1", "-i", "daisy.png"]
+                    graph += f";[{cur}][{n}:v]{moving}:shortest=1[d]"
+                    cur, n = "d", n + 1
+                for k, (c, (pieces, (x, y))) in enumerate(stills):
+                    _still_png(folder / f"still{k}.png", pieces[0])
+                    a, b = c.at_ms / 1000, c.end_ms / 1000
+                    inputs += ["-loop", "1", "-i", f"still{k}.png"]
+                    graph += (f";[{n}:v]format=rgba,fade=t=in:st={a:.3f}:d=0.25:alpha=1,"
+                              f"fade=t=out:st={max(a, b - 0.15):.3f}:d=0.15:alpha=1[s{k}]"
+                              f";[{cur}][s{k}]overlay=x={x}:y={y}:enable='between(t,{a:.3f},{b:.3f})':shortest=1[o{k}]")
+                    cur, n = f"o{k}", n + 1
+                graph += f";[{cur}]{'fade=' + after + ',' if after else ''}format=yuv420p[v]"
+                picture = ["-filter_complex", graph, "-map", "[v]"]
             with _writing(final) as part:
                 _run([common.ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-                      "-i", "list.txt", "-i", "level.wav", "-map", "0:v", "-map", "1:a", "-vf", vf + ",format=yuv420p",
+                      "-i", "list.txt", "-i", "level.wav", *inputs, *picture, "-map", "1:a",
                       "-r", str(FPS), *enc, "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                       "-af", af, "-ar", "48000", "-ac", "2", "-c:a", "aac", "-b:a", "192k", "-t", f"{total:.3f}",
                       "-movflags", "+faststart", str(part.resolve())], cwd=tmp)
@@ -952,6 +1087,26 @@ class PilotRenderer:
         return RenderResult(run_id=timeline.run_id, timeline_version=timeline.version,
                             path=str(path).replace("\\", "/"),
                             reused_shots=[v.shot_seq for v, (_, hit) in zip(timeline.video, done, strict=True) if hit])
+
+    def has(self, path: str) -> bool:
+        """Is this file of a run there (the cover beside its video)?"""
+        p = Path(path)
+        return (p if p.is_absolute() else ROOT / p).is_file()
+
+    def cover(self, timeline: Timeline, title: str) -> str | None:
+        """cover_v<n>.jpg next to the video (workers/cover.py): her opening shot, framed, the product's name on it."""
+        from .cover import figure_cover, make_cover
+
+        out = self.out_root / timeline.run_id / f"cover_v{timeline.version}.jpg"
+        sticker = next((c for c in timeline.cutouts if c.still), None)  # her whole figure, found for the sticker
+        if sticker and figure_cover(common.ffmpeg_bin(), path_of(sticker.asset_id), sticker, title, out):
+            return str(out.relative_to(ROOT) if out.is_relative_to(ROOT) else out).replace("\\", "/")
+        first = next((v for v in timeline.video if v.live), timeline.video[0])
+        if first.asset_id == "placeholder:missing":
+            return None
+        at = first.in_ms  # the opening picture starts on a frame checked to be sharp (video.opening_shows_it)
+        make_cover(common.ffmpeg_bin(), path_of(first.asset_id), at, title, out)
+        return str(out.relative_to(ROOT) if out.is_relative_to(ROOT) else out).replace("\\", "/")
 
     def render(self, timeline: Timeline, previous: RenderResult | None = None) -> RenderResult:
         import cues as cuelib
@@ -988,7 +1143,7 @@ class PilotRenderer:
             # mostly lies over that shot)
             video_end = max(v.at_ms + (v.out_ms - v.in_ms) for v in timeline.video)
             hold = max(0, timeline.duration_ms - video_end) / 1000
-            vf = f"tpad=stop_mode=clone:stop_duration={hold},subtitles=captions.ass"
+            vf = f"tpad=stop_mode=clone:stop_duration={hold},{_subtitles(Path(tmp))}"
             total = timeline.duration_ms / 1000
             fade = timeline.fade_out_ms / 1000
             if fade:  # end softly instead of cutting off mid-gesture

@@ -27,6 +27,11 @@ class SchemaMismatch(RuntimeError):
     pass
 
 
+SITE = "@media-host"  # this copy runs where the media files are: the database lets only it take, cancel or delete
+# the jobs submitted for review here (2026-12-03: a colleague's copy on another computer shares the database through
+# the office network and failed or cancelled them; see the skip_foreign_claims rule in the database)
+
+
 def open_pool(url: str, schema: str, max_size: int = 8) -> ConnectionPool:
     """A pool whose connections see only the platform schema (plus `public` for extensions).
 
@@ -36,7 +41,7 @@ def open_pool(url: str, schema: str, max_size: int = 8) -> ConnectionPool:
     valid_schema(schema)
     return ConnectionPool(url, min_size=1, max_size=max_size, open=True, check=ConnectionPool.check_connection,
                           kwargs={"row_factory": dict_row, "options": f"-c search_path={schema},public",
-                                  "application_name": f"foundation-{schema}"})
+                                  "application_name": f"foundation-{schema}{SITE}"})
 
 
 def migrate(url: str, schema: str, to: int | None = None, files: list[Path] = MIGRATIONS) -> int:

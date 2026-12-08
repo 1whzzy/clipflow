@@ -9,6 +9,11 @@ from ..workers.pilot import _same_color
 from .store import LibraryStore
 
 
+def other_item(segment: dict) -> bool:
+    """A selling stretch whose pictures mostly show another item (store.NOT_OTHER_ITEM), unless a person confirmed it."""
+    return segment.get("kind") == "sell_block" and segment.get("quality") == "bad" and not segment.get("confirmed")
+
+
 @dataclass
 class PostgresLibrary:
     store: LibraryStore
@@ -19,7 +24,8 @@ class PostgresLibrary:
         with a usable picture (the knowledge base), then the rest, newest ingestion first."""
         seen: dict[str, None] = {p: None for p in self.store.richest_replays(product)}
         for s in self.store.segments(product, kind="sell_block"):  # newest ingestion first
-            seen.setdefault(s["path"], None)
+            if not other_item(s):
+                seen.setdefault(s["path"], None)
         if seen:
             return [SourceVideo(asset_id=p) for p in seen]
         return self.fallback.replays_for(product) if self.fallback else []
@@ -32,7 +38,7 @@ class PostgresLibrary:
         """The blocks a person confirmed; if none were, the ones ingestion filed on its own (found by the
         same 商品定位 Agent, high or medium confidence), so the run doesn't search the replay again."""
         rows = (self.store.segments(product, kind="sell_block", asset_path=asset_id, confirmed_only=True)
-                or self.store.segments(product, kind="sell_block", asset_path=asset_id))
+                or [r for r in self.store.segments(product, kind="sell_block", asset_path=asset_id) if not other_item(r)])
         if not rows:
             return None
         blocks = [Block(start_ms=r["start_ms"], end_ms=r["end_ms"], confidence=r["confidence"] or "high",
@@ -58,7 +64,8 @@ class PostgresLibrary:
                 continue
             color = next((c for c in colors if s["color"] and _same_color(s["color"], c)), s["color"])
             out.append((s["path"], AssetRange(start_ms=s["start_ms"], end_ms=s["end_ms"], shot_type=s["shot_type"],
-                                              color=color, quality=s["quality"], confirmed=s["confirmed"])))
+                                              color=color, quality=s["quality"], confirmed=s["confirmed"],
+                                              parts=[p for p in (s["evidence"] or []) if isinstance(p, str)])))
         usable = [(p, r) for p, r in out if r.quality != "bad"]  # footage filed as bad only when nothing else is
         return usable or out
 

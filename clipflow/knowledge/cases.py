@@ -29,8 +29,11 @@ def category_of(product_category: str, known: set[str]) -> str:
     c = (product_category or "").strip()
     if c in known:
         return c
+    # 2026-12-04: 毛呢大衣 (人间晚秋) and 鹅绒服 (寒屿清川) found no category and got no reference openings at all
     for suffix, group in (("裤", "裤子"), ("半身裙", "半身裙"), ("连衣裙", "连衣裙"), ("裙", "半身裙"),
-                          ("衬衫", "衬衫"), ("外套", "外套"), ("西装", "西装"), ("针织", "针织衫"), ("T恤", "T恤")):
+                          ("衬衫", "衬衫"), ("西装", "西装"), ("外套", "外套"), ("大衣", "外套"), ("绒服", "外套"),
+                          ("风衣", "外套"), ("夹克", "外套"), ("针织", "针织衫"), ("毛衣", "针织衫"), ("开衫", "针织衫"),
+                          ("打底", "针织衫"), ("T恤", "T恤"), ("卫衣", "T恤"), ("马甲", "马甲")):
         if suffix in c and group in known:
             return group
     return c

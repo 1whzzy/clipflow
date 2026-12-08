@@ -1,0 +1,76 @@
+x-app: &app
+  image: clipflow-ubuntu-app:local
+  pull_policy: never
+  environment:
+    DATABASE_URL: postgresql://clipflow:${CLIPFLOW_DB_PASSWORD:?Set CLIPFLOW_DB_PASSWORD}@db:5432/clipflow
+    FOUNDATION_API_HOST: 0.0.0.0
+    FOUNDATION_API_PORT: 1118
+    LLM_BASE_URL: ${LLM_BASE_URL:-}
+    LLM_API_KEY: ${LLM_API_KEY:-}
+    LLM_MODEL: ${LLM_MODEL:-}
+    LLM_VISION_MODEL: ${LLM_VISION_MODEL:-}
+    LLM_ROUTINE_MODEL: ${LLM_ROUTINE_MODEL:-}
+    LLM_CHECK_MODEL: ${LLM_CHECK_MODEL:-}
+    LLM_CHECK_EFFORT: ${LLM_CHECK_EFFORT:-}
+    LLM_PICK_MODEL: ${LLM_PICK_MODEL:-}
+    LLM_PICK_EFFORT: ${LLM_PICK_EFFORT:-}
+    HF_HOME: /app/hf-cache
+    CLIPFLOW_E5_MODEL_DIR: ${CLIPFLOW_E5_MODEL_DIR:-}
+  volumes:
+    - work:/app/pilot/work
+    - renders:/app/renders
+    - hf-cache:/app/hf-cache
+    - ./material:/app/material:ro
+    - ./footage:/app/footage:ro
+    - ./models:/app/models:ro
+
+services:
+  db:
+    image: clipflow-postgres:18-pgvector
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: clipflow
+      POSTGRES_USER: clipflow
+      POSTGRES_PASSWORD: ${CLIPFLOW_DB_PASSWORD:?Set CLIPFLOW_DB_PASSWORD}
+    volumes:
+      - db:/var/lib/postgresql
+      - ./00-extensions.sql:/docker-entrypoint-initdb.d/00-extensions.sql:ro
+      - ./library.sql:/docker-entrypoint-initdb.d/10-library.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U clipflow -d clipflow']
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  migrate:
+    <<: *app
+    depends_on:
+      db:
+        condition: service_healthy
+    command: [python, -m, foundation.db, migrate]
+
+  api:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: [python, -m, foundation.api]
+    ports:
+      - '127.0.0.1:${CLIPFLOW_PORT:-18118}:1118'
+    restart: unless-stopped
+
+  worker:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: [python, -m, foundation.worker, --types, 'echo,clip,report,ingest', --parallel, '1']
+    stop_signal: SIGINT
+    restart: unless-stopped
+
+volumes:
+  db:
+  work:
+  renders:
+  hf-cache:

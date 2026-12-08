@@ -266,8 +266,74 @@ def voice_track(audio: list, total_ms: int, ffmpeg: str, path_of, vad) -> np.nda
         x = x[max(0, -int((r["at"] - lead) * SR / 1000)):]
         j = min(len(out), i + len(x))
         out[i:j] += x[:j - i]
+    joins = []  # where one piece meets the next head on: the room's music jumps there, so it dips
+    for r, nxt in zip(runs, runs[1:]):
+        end = r["at"] + r["out"] - r["in"]
+        if nxt["at"] - end > JOIN_MS:  # a pause put in between two lines (finish.breathe): the room, not a hole
+            room_fill(out, end, nxt["at"], vad)
+        else:
+            joins.append(nxt["at"])
     out = out[:int(total_ms * SR / 1000)]
-    return quiet_between(out, vad)
+    return quiet_between(out, vad, joins)
+
+
+ROOM_LOOK_MS = 1500  # where the room's sound is taken from: this much on either side of the pause
+ROOM_PIECE_MS = 60
+ROOM_FADE_MS = 25
+ROOM_SHARE = 0.5  # of the pieces around where nobody speaks, this share is quieter than the one used
+ROOM_VOICE = 0.3  # speech probability under which nobody speaks
+ROOM_UNDER_DB = 6.0  # the fill is at least this much under the loud pieces around (her voice)
+
+
+def room_fill(out: np.ndarray, start_ms: int, end_ms: int, vad=None) -> None:
+    """Fill [start_ms, end_ms) of `out` (in place) with the room's sound: a ROOM_PIECE_MS piece from around it where
+    nobody speaks (`vad`: speech probability per 32 ms of 16 kHz samples), played forwards and backwards in turn (no
+    click where the copies meet), faded in and out over the pieces' own fades on either side."""
+    piece, fade = ROOM_PIECE_MS * SR // 1000, ROOM_FADE_MS * SR // 1000
+    a, b = int(start_ms * SR / 1000), min(len(out), int(end_ms * SR / 1000))
+    if b <= a:
+        return
+    hop, look = piece // 4, ROOM_LOOK_MS * SR // 1000
+    lo0, hi0 = max(0, a - look - fade), min(len(out), b + look)
+    spots = [k for k in range(lo0, max(lo0, a - piece), hop)] + [k for k in range(b, hi0 - piece, hop)]
+    if not spots:
+        return
+    share = ROOM_SHARE
+    if vad is not None:  # only where nobody speaks: the room's level between words, never a soft syllable
+        span = out[lo0:hi0]
+        v = vad(np.interp(np.arange(0, len(span), SR / 16000), np.arange(len(span)), span).astype(np.float32))
+        if v is not None and len(v):
+            step = SR * 32 // 1000
+
+            def silent(k):
+                i, j = (k - lo0) // step, (k - lo0 + piece) // step + 1
+                return len(v[i:j]) > 0 and float(np.max(v[i:j])) < ROOM_VOICE
+            quiet = [k for k in spots if silent(k)]
+            # nowhere silent around (she talks on on both sides): the quietest piece, never the middle one, which
+            # was her voice, looped into a syllable heard as 「谢谢」 (寒屿清川's first pause, 2026-12-04)
+            share = ROOM_SHARE if quiet else 0.0
+            spots = quiet or spots
+    # the room as it usually sounds between her words: the quietest piece was near silence, and the pause a hole in
+    # the sound (-25..-33 dB under her voice where the editors' pauses are -3..-8 dB, 2026-12-03)
+    power = sorted(spots, key=lambda k: float(np.mean(out[k:k + piece] ** 2)))
+    k = power[int(len(power) * share)]
+    bit = out[k:k + piece].copy()
+    voice = float(np.mean(out[power[int(len(power) * 0.9)]:power[int(len(power) * 0.9)] + piece] ** 2))
+    # whatever was found stays under her voice; a piece that may be her (nowhere silent) well under it
+    most = voice * 10 ** (-ROOM_UNDER_DB * (1 if share else 2) / 10)
+    have = float(np.mean(bit ** 2))
+    if have > most > 0:
+        bit *= float(np.sqrt(most / have))
+    n = b - a + 2 * fade
+    tiled = np.concatenate([bit if i % 2 == 0 else bit[::-1] for i in range(n // piece + 1)])[:n]
+    ramp = np.sin(np.linspace(0, np.pi / 2, fade, dtype=np.float32))
+    tiled[:fade] *= ramp
+    tiled[-fade:] *= ramp[::-1]
+    lo = a - fade
+    if lo < 0:
+        tiled, lo = tiled[-lo:], 0
+    hi = min(len(out), lo + len(tiled))
+    out[lo:hi] += tiled[:hi - lo]
 
 
 def at_tempo(x: np.ndarray, s: float, ffmpeg: str, total_ms: int) -> np.ndarray:
@@ -281,18 +347,32 @@ def at_tempo(x: np.ndarray, s: float, ffmpeg: str, total_ms: int) -> np.ndarray:
     return np.pad(x, (0, max(0, n - len(x))))[:n].astype(np.float32)
 
 
-BETWEEN = 0.35  # what is left of the room between words (-9 dB): her softest endings pass for room (the 巾 of 小围巾)
+BETWEEN = 0.75  # what is left of the room between words (-2.5 dB): the shop's editors keep it running, 3-8 dB under
+# her voice (2026-12-03, three of their videos measured); at 0.35 (-9 dB) every pause was a hole in the sound, and the
+# video sounded cut up, her softest endings with it (the 巾 of 小围巾)
+AT_JOIN = 0.4  # at a join the room's music jumps: only there it dips, for JOIN_DIP_MS either side
+JOIN_DIP_MS = 150
 
 
-def quiet_between(x: np.ndarray, vad) -> np.ndarray:
-    """The room's music turned down between words, as in the published videos: it starts and stops at every join and
-    gives each one away. Her words themselves are not touched."""
+def quiet_between(x: np.ndarray, vad, joins_ms: list[int] | None = None) -> np.ndarray:
+    """The room's sound a little lower between words, and lower only around the joins, where its music would jump
+    and give the cut away. Her words themselves are not touched."""
     from ..audio_cut import gate
 
     v = vad(np.interp(np.arange(0, len(x), SR / 16000), np.arange(len(x)), x).astype(np.float32))
     if v is None or not len(v):
         return x
-    return x * (BETWEEN + (1 - BETWEEN) * gate(v, len(x), SR))
+    floor = np.full(len(x), BETWEEN, np.float32)
+    ramp = JOIN_DIP_MS * SR // 1000
+    for at in joins_ms or []:
+        c = int(at * SR / 1000)
+        a, b = max(0, c - 2 * ramp), min(len(x), c + 2 * ramp)
+        if b <= a:
+            continue
+        t = np.abs(np.arange(a, b) - c) / ramp  # 0 at the join, 1 at JOIN_DIP_MS, 2 at the dip's ends
+        dip = AT_JOIN + (BETWEEN - AT_JOIN) * np.clip(t - 1, 0, 1)
+        floor[a:b] = np.minimum(floor[a:b], dip.astype(np.float32))
+    return x * (floor + (1 - floor) * gate(v, len(x), SR))
 
 
 # ---- text -----------------------------------------------------------------------------------------
@@ -321,6 +401,101 @@ LOOK = {"title": r"\i1\bord3\shad2\fad(0,180)\fscx104\fscy104\t(0,260,\fscx100\f
 LOOK["label"] = LOOK["number"]
 
 
+HOST_FONT = "KaiTi"  # brush script, as the editors' tag (a plain bold sans read stiff, 2026-12-03); ships with Windows
+HOST_BANDS = ("&HA466F5&", "&HC99AFA&", "&HF0E2FE&")  # #F566A4 → #FA9AC9 → #FEE2F0 top to bottom (BGR): pink into white
+
+
+def _circle(r: int) -> str:
+    k = 0.5523 * r
+    return (f"m {r} 0 b {r + k:.1f} 0 {2 * r} {r - k:.1f} {2 * r} {r} b {2 * r} {r + k:.1f} {r + k:.1f} {2 * r} {r} {2 * r} "
+            f"b {r - k:.1f} {2 * r} 0 {r + k:.1f} 0 {r} b 0 {r - k:.1f} {r - k:.1f} 0 {r} 0")
+
+
+def host_lines(o, ts) -> list[str]:
+    """The anchor's tag: her figure and name over her height/weight in brush script, filled pink fading to white (three
+    clipped bands of the same text), a white edge with a soft glow, and a round badge with a pink check before it."""
+    name, _, numbers = o.text.partition("\n")
+    a, b = ts(o.start_ms), ts(o.end_ms)
+    out = []
+    for text, y, size in ((name, o.y, o.size), (numbers, o.y + int(o.size * 1.1), int(o.size * 0.9))):
+        base = rf"\an9\pos({o.x},{y})\fn{HOST_FONT}\fs{size}\b1\fad(300,0)"
+        out.append(rf"Dialogue: 5,{a},{b},D,,0,0,0,,{{{base}\1a&HFF&\3c&HFFFFFF&\3a&H50&\bord8\blur7}}{_safe(text)}")
+        out.append(rf"Dialogue: 6,{a},{b},D,,0,0,0,,{{{base}\1c&HFFFFFF&\3c&HFFFFFF&\bord3\blur0.6}}{_safe(text)}")
+        for k, color in enumerate(HOST_BANDS):
+            top, bottom = y + k * size // 3, y + (k + 1) * size // 3 + 1
+            out.append(rf"Dialogue: 7,{a},{b},D,,0,0,0,,{{{base}\1c{color}\bord0\shad0\clip(0,{top},1080,{bottom})}}"
+                       + _safe(text))
+    r = o.size // 2  # the badge, left of the name (brush script runs about 0.95 of its size a character)
+    x = o.x - int(o.size * 0.95 * len(name)) - 2 * r - 12
+    out.append(rf"Dialogue: 6,{a},{b},D,,0,0,0,,{{\an7\pos({x},{o.y + 4})\p1\1c&HFFFFFF&\bord2\3c{HOST_BANDS[2]}\blur1"
+               rf"\fad(300,0)}}{_circle(r)}")
+    out.append(rf"Dialogue: 7,{a},{b},D,,0,0,0,,{{\an5\pos({x + r},{o.y + 4 + r})\fs{int(o.size * 0.8)}\b1"
+               rf"\1c{HOST_BANDS[0]}\bord0\fad(300,0)}}✔")
+    return out
+
+
+
+
+def daisy_png(path, size: int = 88) -> None:
+    """The small smiling daisy that walks along the bottom of the shop's videos: six white petals, a yellow middle,
+    two eyes and a smile. Drawn here (no image library on the workstation), four times over and averaged for soft
+    edges, written as an RGBA PNG by ffmpeg."""
+    import math
+    import subprocess
+
+    from . import pilot
+
+    k = 4
+    n = size * k
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32) / k
+    c = size / 2
+
+    def disc(x, y, r):
+        return ((xx - x) ** 2 + (yy - y) ** 2) <= r * r
+
+    rgb = np.zeros((n, n, 3), np.float32)
+    alpha = np.zeros((n, n), np.float32)
+
+    def paint(mask, color, a=1.0):
+        rgb[mask] = color
+        alpha[mask] = np.maximum(alpha[mask], a)
+
+    petal_r, ring = size * 0.2, size * 0.25
+    shadow = np.zeros((n, n), bool)
+    for i in range(6):
+        t = math.pi / 2 + i * math.pi / 3
+        shadow |= disc(c + ring * math.cos(t), c + ring * math.sin(t) + size * 0.03, petal_r + size * 0.02)
+    paint(shadow, (0.86, 0.82, 0.78), 0.55)  # a soft edge, so it reads on a white floor
+    for i in range(6):
+        t = math.pi / 2 + i * math.pi / 3
+        paint(disc(c + ring * math.cos(t), c + ring * math.sin(t), petal_r), (1.0, 1.0, 1.0))
+    paint(disc(c, c, size * 0.19), (1.0, 0.80, 0.18))
+    eye = size * 0.028
+    paint(disc(c - size * 0.065, c - size * 0.02, eye), (0.25, 0.16, 0.10))
+    paint(disc(c + size * 0.065, c - size * 0.02, eye), (0.25, 0.16, 0.10))
+    smile = (((xx - c) ** 2 + (yy - c - size * 0.01) ** 2) <= (size * 0.085) ** 2) & (
+        ((xx - c) ** 2 + (yy - c - size * 0.01) ** 2) >= (size * 0.06) ** 2) & (yy > c + size * 0.035)
+    paint(smile, (0.25, 0.16, 0.10))
+    paint(disc(c - size * 0.11, c + size * 0.04, size * 0.025), (1.0, 0.62, 0.55), 0.8)  # cheeks
+    paint(disc(c + size * 0.11, c + size * 0.04, size * 0.025), (1.0, 0.62, 0.55), 0.8)
+    rgba = np.dstack([rgb * alpha[..., None], alpha]).reshape(size, k, size, k, 4).mean(axis=(1, 3))
+    rgba[..., :3] /= np.maximum(rgba[..., 3:], 1e-6)  # back from premultiplied
+    raw = (np.clip(rgba, 0, 1) * 255).astype(np.uint8).tobytes()
+    subprocess.run([pilot.common.ffmpeg_bin(), "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba",
+                    "-s", f"{size}x{size}", "-i", "-", "-frames:v", "1", str(path)], input=raw, check=True)
+
+
+def mascot_overlay(timeline, total_s: float) -> str | None:
+    """The ffmpeg overlay expression for the progress daisy, or None without one: from the left edge to the right
+    over the whole video (a progress bar without the bar), bobbing a little as it goes."""
+    o = next((o for o in timeline.overlays if o.kind == "progress"), None)
+    if o is None or total_s <= 0:
+        return None
+    left, right = o.x - o.size, 1080 - o.x - o.size  # its centre goes from x to 1080 - x (the image is 2 x size)
+    return (f"overlay=x='{left}+({right - left})*min(t/{total_s:.3f},1)':"
+            f"y='{o.y - o.size}+5*sin(2*PI*t*1.6)':eval=frame:format=auto")
+
+
 def ass(timeline, font: str = "Microsoft YaHei") -> str:
     lines = []
 
@@ -335,6 +510,12 @@ def ass(timeline, font: str = "Microsoft YaHei") -> str:
         put(2, c.start_ms, c.end_ms, rf"{pos}\bord7\blur9\shad0\1a&HFF&\3c&H000000&\3a&H70&", text)
         put(3, c.start_ms, c.end_ms, rf"{pos}\bord3\blur0.8\shad0\1c&HFFFFFF&\3c{EDGE}", text)
     for o in timeline.overlays:
+        if o.kind == "progress":  # drawn by the renderer (mascot_overlay)
+            continue
+        if o.kind == "host":  # 「大骨架科科」 over 「168/110」 in the top corner, as the shop's editors set it
+            for line in host_lines(o, _ts):
+                lines.append(line)
+            continue
         if o.kind == "title":
             text = o.text
             if o.accent and o.accent in text:

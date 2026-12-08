@@ -37,6 +37,8 @@ AROUND_MS = 1500  # heard with it, for where its words really are
 EDGE_MS = 2600  # heard alone at each end
 BATCH = 16  # more fills the 16 GB card when several videos are made; hearings at once
 MAX_TOKENS = 160  # a 15 s stretch is about 100: more is the recognizer repeating itself
+TOKENS_PER_S = 14  # longer stretches get this many a second (a finished line of 23 s at 1.25x was heard only to its
+# middle under 160, and its end reported missing, 2026-12-03); the recognizer takes at most 440
 LONGEST = 28.0  # seconds: longer hearings go through the one-at-a-time recognizer
 IDLE_S = 300  # the server frees the GPU after this long without work
 
@@ -200,7 +202,7 @@ class Ears:
         segments, _ = self._many.transcribe(np.concatenate(padded), language="zh", beam_size=2, temperature=0.0,
                                             word_timestamps=words, initial_prompt=prompt, without_timestamps=False,
                                             clip_timestamps=clips, batch_size=BATCH,
-                                            max_new_tokens=MAX_TOKENS)
+                                            max_new_tokens=min(440, max(MAX_TOKENS, int(max(map(len, padded)) / RATE * TOKENS_PER_S))))
         out: list[list] = [[] for _ in parts]
         marks = [a // step for a in starts]
         for s in segments:

@@ -1,9 +1,12 @@
 """Nodes 14–18: the shared video stage (Plan → Timeline → MP4 → checks → human review → delivery)."""
+import re
+from pathlib import PurePosixPath
+
 from langgraph.runtime import Runtime
 
 from ..agents.captions import fits
 from ..contracts import (
-    AudioItem, Caption, Decision, Delivery, EndCard, Plan, Product, QCCheck, QCReport, RenderResult, RunRequest,
+    AudioItem, Caption, Decision, Delivery, EndCard, FrameTags, Plan, Product, QCCheck, QCReport, RenderResult, RunRequest,
     Timeline, Transcript, VideoItem,
 )
 from ..finish import bar_problems, cue_times, cues_from_words, faster, finish, said
@@ -119,18 +122,21 @@ def make_timeline(plan: Plan, req: RunRequest, version: int, cue_chars: int = 16
 def _pictures(shot) -> list[tuple]:
     """(clip, offset in the shot, length) for each picture of a shot: its clip, then its cutaways, each
     for as long as it lasts; the last one runs to the end of the shot."""
-    clips = [shot.clip, *shot.cutaways] if shot.clip and shot.cutaways else [shot.clip]
+    clips = [c for c in (shot.clip, *shot.cutaways) if c is not None]  # a shot may have no clip of its own (F-04)
     out, off = [], 0
     for n, clip in enumerate(clips):
         left = shot.duration_ms - off
         length = left if n == len(clips) - 1 else min(left, clip.out_ms - clip.in_ms)
-        if length <= 0:
-            break
+        if length <= 0:  # a picture that lasts no time: skipped, the next one shows instead
+            continue
         out.append((clip, off, length))
         off += length
     if off < shot.duration_ms:  # the cutaways ran short: the last picture holds to the end
-        clip, start, _ = out[-1]
-        out[-1] = (clip, start, shot.duration_ms - start)
+        if out:
+            clip, start, _ = out[-1]
+            out[-1] = (clip, start, shot.duration_ms - start)
+        else:  # nothing to show: the shot keeps its time as a hole, as before
+            out.append((None, 0, shot.duration_ms))
     return out
 
 
@@ -155,12 +161,149 @@ def build_timeline(state: RunState, runtime: Runtime[RunContext]) -> dict:
     if ctx.rules.finish:  # the house style: the same for every product
         position = finished_caption_position(req.product.category)
         tl = tl.model_copy(update={"captions": [c.model_copy(update={"position": position}) for c in tl.captions]})
-        tl = finish(tl, req.product, _pauses(ctx), getattr(ctx.frames, "face", None),
+        tl = finish(tl, on_screen_host(ctx, req.product, plan), _pauses(ctx), getattr(ctx.frames, "face", None),
                     title=plan.title, accent=plan.title_accent, look=plan.title_look,
-                    chars=_characters(plan), details=_detail_finder(ctx, req.product))
+                    chars=_characters(plan), details=_detail_finder(ctx, req.product),
+                    hosts=ctx.rules.hosts, mascot=ctx.rules.progress_mascot)
         if plan.mode == "slice":
-            tl = faster(tl, ctx.limits.tempo)
+            tl = faster(tl, fitted_tempo(ctx, req, tl))
+            if ctx.limits.sticker:
+                tl = with_sticker(ctx, tl)
+            if state.get("frame_tags"):  # the cover is cut from the opening picture too (workers/pilot.cover)
+                tl = opening_shows_it(tl, load(ctx, state, "frame_tags", FrameTags).tags, _sharp(ctx))
     return {"timeline": ctx.store.put("timeline", tl)}
+
+
+OPENING_LOOKS = ("look_half", "look_full", "detail_match", "detail_fit")  # the piece on her, not a fabric close-up
+OPENING_TRIES = 12  # start points tried for a sharp first frame
+OPENING_PICTURE_MS = 3000
+OPENING_LEAST_MS = 1000  # of the opening picture, at most, taken from where the piece shows
+TAG_GAP_MS = 3000  # frames tagged this close together are one run (look: one every 2 s)
+
+
+def opening_shows_it(tl: Timeline, tags: list, sharp=None) -> Timeline:
+    """The opening picture (and so the cover) where the piece itself is clearly seen. She often talks about it with a
+    jacket over it (一帘竹吟, 2026-12-07: the blouse hidden under an olive jacket in the opening and the cover): its
+    first seconds then come from the nearest moment of the same replay the look step tagged as showing it clearly,
+    starting on a sharp frame (`sharp(asset, ms)`, the quality check's own test: she moves a lot there)."""
+    if not tl.video or not tags:
+        return tl
+    first = tl.video[0]
+    mine = sorted((t for t in tags if t.asset_id == first.asset_id), key=lambda t: t.at_ms)
+
+    def shows(t) -> bool:
+        return t.product_visible == "clear" and t.same_item == "yes" and t.shot_type in OPENING_LOOKS
+
+    s = first.speed or 1.0
+    span = round((first.out_ms - first.in_ms) * s)  # of the replay
+    seen = [t for t in mine if first.in_ms - TAG_GAP_MS // 2 <= t.at_ms <= first.in_ms + span]
+    if seen and sum(map(shows, seen)) * 2 >= len(seen):  # shown clearly: as it is; not looked at is no proof (一帘竹吟, 2026-12-07)
+        return tl
+    runs: list[list] = []
+    for t in mine:
+        if not shows(t):
+            continue
+        if runs and t.at_ms - runs[-1][-1].at_ms <= TAG_GAP_MS:
+            runs[-1].append(t)
+        else:
+            runs.append([t])
+    k = min(first.out_ms - first.in_ms, OPENING_PICTURE_MS)  # of the video
+    if k < first.out_ms - first.in_ms:  # back to her own picture where a line of hers ends, not inside one (一帘竹吟,
+        ends = sorted({a.at_ms + round((a.out_ms - a.in_ms) / (tl.tempo or 1.0)) - first.at_ms  # 2026-12-08: at 2.5 s)
+                       for a in tl.audio if a.kind == "live"})
+        inside = [e for e in ends if OPENING_LEAST_MS <= e < first.out_ms - first.in_ms]
+        if inside:
+            k = max([e for e in inside if e <= k], default=min(inside))
+    need = round(k * s)
+    starts = sorted((t.at_ms for r in runs for t in r if r[-1].at_ms + TAG_GAP_MS // 2 - t.at_ms >= need),
+                    key=lambda ms: abs(ms - first.in_ms))
+    a = next((ms for ms in starts[:OPENING_TRIES] if sharp is None or sharp(first.asset_id, ms)), None)
+    if a is None:
+        return tl
+    shown = first.model_copy(update={"in_ms": a, "out_ms": a + k, "room_ms": 0, "focus": (0.5, 0.5), "frame": None,
+                                     "zoom": (1.0, 1.0)})
+    rest = [] if k >= first.out_ms - first.in_ms else [first.model_copy(update={
+        "in_ms": first.in_ms + need, "out_ms": first.in_ms + need + first.out_ms - first.in_ms - k,
+        "at_ms": first.at_ms + k, "punch": False})]
+    return tl.model_copy(update={"video": [shown, *rest, *tl.video[1:]]})
+
+
+def _sharp(ctx: RunContext):
+    clear = getattr(ctx.frames, "clear", None)
+    if clear is None:
+        return None
+
+    def sharp(asset: str, ms: int) -> bool:
+        try:
+            return bool(clear(asset, ms))
+        except Exception:  # noqa: BLE001  unreadable: not this one
+            return False
+
+    return sharp
+
+
+TEMPO_MARGIN_MS = 800  # over the shortest allowed length, for the cuts and pauses that come after
+
+
+def fitted_tempo(ctx: RunContext, req, tl: Timeline) -> float:
+    """Her pace for this video: limits.tempo, or slower (down to limits.min_tempo) when the narration would come out
+    under the shortest allowed length at that pace."""
+    shortest = req.options.target_ms[0] * ctx.rules.bar.min_length_share + TEMPO_MARGIN_MS
+    natural = tl.duration_ms / shortest  # the pace that lands exactly on the shortest length
+    return round(max(min(ctx.limits.tempo, natural), min(ctx.limits.min_tempo, ctx.limits.tempo)), 3)
+
+
+def on_screen_host(ctx: RunContext, product, plan):
+    """The product with `anchor` set to whoever is on screen: the host of the replay most of her lines come from
+    (rules.replay_hosts, longest matching prefix), else the product sheet's."""
+    from collections import Counter
+
+    used = Counter(s.speech.asset_id for s in plan.shots if s.speech and s.speech.kind == "live")
+    if not used:
+        return product
+    asset = used.most_common(1)[0][0]
+    match = max((p for p in ctx.rules.replay_hosts if asset.startswith(p)), key=len, default=None)
+    if match is None or ctx.rules.replay_hosts[match] == product.anchor:
+        return product
+    return product.model_copy(update={"anchor": ctx.rules.replay_hosts[match]})
+
+
+STICKER = {"x": 175, "bottom": 1390, "height": 470}  # left of her, above the captions (the reference edits)
+STICKER_NEAR_MS = 600_000  # her full-length moments this near her lines (the outfit check rejects another outfit)
+STICKER_TRIES = 10
+
+
+def with_sticker(ctx: RunContext, tl: Timeline) -> Timeline:
+    """The editors' outfit sticker: a small still of her whole figure in the outfit beside the picture, from after the
+    opening shot to the end (all three reference edits have one). Its moments are her full-length runs near her lines
+    (frames.full_length), longest first; the renderer cuts the first that shows her whole figure, or leaves it out."""
+    from ..contracts.timeline import Cutout
+
+    full = getattr(ctx.frames, "full_length", None)
+    live = [a for a in tl.audio if a.kind == "live"]
+    if full is None or not live or not tl.video:
+        return tl
+    asset = max({a.asset_id for a in live}, key=lambda x: sum(a.out_ms - a.in_ms for a in live if a.asset_id == x))
+    mine = [a for a in live if a.asset_id == asset]
+    lo, hi = min(a.in_ms for a in mine), max(a.out_ms for a in mine)
+    try:
+        runs = full(asset, max(0, lo - STICKER_NEAR_MS), hi + STICKER_NEAR_MS)
+    except Exception:  # noqa: BLE001
+        return tl
+    def away(r):  # 0 inside her lines' span, else how far from it: the nearer, the likelier the same outfit
+        mid = (r[0] + r[1]) // 2
+        return 0 if lo <= mid <= hi else min(abs(mid - lo), abs(mid - hi))
+
+    runs = sorted(runs, key=lambda r: (away(r), -(r[1] - r[0])))[:STICKER_TRIES]
+    if not runs:
+        return tl
+    moments = [(a + b) // 2 for a, b in runs]
+    talking = max(mine, key=lambda a: a.out_ms - a.in_ms)  # her longest line: she has the product on
+    start = tl.video[1].at_ms if len(tl.video) > 1 else 0  # after the opening shot
+    end = max(start + 1000, tl.duration_ms - 300)
+    cut = Cutout(asset_id=asset, in_ms=moments[0], other_ms=moments[1:], plate_ms=0, at_ms=start, end_ms=end,
+                 still=True, outfit_ms=(talking.in_ms + talking.out_ms) // 2, **STICKER)
+    return tl.model_copy(update={"cutouts": [*tl.cutouts, cut]})
 
 
 def _detail_finder(ctx: RunContext, product):
@@ -206,6 +349,87 @@ def _characters(plan: Plan) -> dict:
     return out
 
 
+def still_said(flag: str, plan: Plan) -> bool:
+    """Is the line a `narration:` flag is about still in the video? Flags of a replay that was tried and given up
+    stayed, and failed a video for lines it doesn't have (人间晚秋, 2026-12-03: 「裤子休闲就配休闲鞋…」 from a
+    replay left behind). Flags that name no line (narration_unreviewed:…) always count."""
+    if not flag.startswith("narration:"):
+        return True
+    head = re.sub(r"[\s,，。.!！?？、]", "", flag.partition(":")[2].partition("：")[0])
+    said = [re.sub(r"[\s,，。.!！?？、]", "", s.line or "") for s in plan.shots]
+    return not head or any(head[:8] in x for x in said)
+
+
+QUIET_DB = -32.0  # dBFS: her room between words is about -40, her voice about -17
+CUT_NEAR_MS = 200
+_EDGE_NOTE = re.compile(r"^(开头|结尾)少了「(.+)」$")
+_UNSAID_NOTE = re.compile(r"^字幕里的「(.+)」没有说$")
+_EXTRA_NOTE = re.compile(r"^(开头|结尾)多出「(.+)」$")
+
+
+def _just_an_answer(words: str) -> bool:
+    from ..agents.cut import ANSWERS, _bare
+
+    return _bare(words) in ANSWERS
+
+
+def _verified(ctx: RunContext, tl: Timeline, line: tuple[int, int, str], note: str) -> str:
+    """The final listen's note on a line without what the sound itself rules out (寒屿清川, 一帘竹吟, 2026-12-08: a short
+    「看」 heard as 「哼」 and a fast 「这种小小的」 failed videos whose words are all there):
+    - a word 「少了」 at a cut that falls in her silence: nothing was said there to cut into;
+    - words 「没有说」 that no cut is near: the video carries her voice unbroken between cuts, so they are in it.
+    A note the sound can't check stays; "" when nothing is left."""
+    loud = getattr(ctx.asr, "loudness", None)
+    live = sorted((a for a in tl.audio if a.kind == "live"), key=lambda a: a.at_ms)
+    tempo = tl.tempo or 1.0
+
+    def end_of(a):
+        return a.at_ms + (a.out_ms - a.in_ms) / tempo
+
+    cuts = [end_of(p) for p, q in zip(live, live[1:]) if p.asset_id != q.asset_id or abs(p.out_ms - q.in_ms) > 20]
+    cuts += [a.at_ms for a in live if a.fade_in]
+
+    def quiet(asset, a_ms, b_ms) -> bool:
+        try:
+            db = loud(asset, a_ms, b_ms) if loud else None
+        except Exception:  # noqa: BLE001
+            return False
+        return db is not None and db <= QUIET_DB
+
+    start, end, text = line
+    kept = []
+    for part in [x for x in note.split("；") if x]:
+        if m := _EDGE_NOTE.match(part):
+            if m.group(1) == "开头":
+                a = min(live, key=lambda x: abs(x.at_ms - start), default=None)
+                if a and abs(a.at_ms - start) < 300 and quiet(a.asset_id, a.in_ms - 80, a.in_ms + 20):
+                    continue
+            else:
+                a = min(live, key=lambda x: abs(end_of(x) - end), default=None)
+                if a and abs(end_of(a) - end) < 300 and quiet(a.asset_id, a.out_ms - 20, a.out_ms + 80):
+                    continue
+        elif (m := _EXTRA_NOTE.match(part)) and _just_an_answer(m.group(2)):
+            continue  # a bare 「对」 in her running speech, left off the captions (人间晚秋, 2026-12-08: 「…很好看呢，对，
+            # 就这个颜色」; the editors' cuts keep 「对呀」 too): not a cut gone wrong
+        elif m := _UNSAID_NOTE.match(part):
+            words = re.sub(r"[\s，。！？、,.!?]", "", m.group(1))
+            caps = [c for c in tl.captions if start - 60 <= c.start_ms < end]
+            said = "".join(re.sub(r"[\s，。！？、,.!?]", "", c.text) for c in caps)
+            at = said.find(words)
+            if at >= 0:
+                n, span = 0, []
+                for c in caps:
+                    t = re.sub(r"[\s，。！？、,.!?]", "", c.text)
+                    if n < at + len(words) and at < n + len(t):
+                        span.append(c)
+                    n += len(t)
+                if span and not any(span[0].start_ms - CUT_NEAR_MS <= x <= span[-1].end_ms + CUT_NEAR_MS
+                                    for x in cuts):
+                    continue
+        kept.append(part)
+    return "；".join(kept)
+
+
 def spoken_lines(timeline: Timeline) -> list[tuple[int, int, str]]:
     """(start, end, words on screen) of each line of the finished video."""
     starts = sorted(a.at_ms for a in timeline.audio if a.kind == "live" and a.fade_in)
@@ -224,8 +448,9 @@ def _pauses(ctx: RunContext):
     if stops is None:
         return getattr(ctx.asr, "inner_pauses", None)
 
-    def pauses(asset: str, start: int, end: int) -> list[tuple[int, int]]:
-        return [(a, b) for a, b in stops(asset, [(max(0, start - 400), end + 400)]) if a > start and b < end]
+    def pauses(asset: str, start: int, end: int, edges: bool = False) -> list[tuple[int, int]]:
+        found = stops(asset, [(max(0, start - 400), end + 400)])  # edges: also the quiet at the line's ends (join_quiet)
+        return found if edges else [(a, b) for a, b in found if a > start and b < end]
 
     return pauses
 
@@ -263,7 +488,15 @@ def render(state: RunState, runtime: Runtime[RunContext]) -> dict:
     ctx = runtime.context
     timeline = load(ctx, state, "timeline", Timeline)
     previous = load(ctx, state, "render", RenderResult) if state.get("render") else None
-    return {"render": ctx.store.put("render", ctx.renderer.render(timeline, previous))}
+    result = ctx.renderer.render(timeline, previous)
+    out = {"render": ctx.store.put("render", result)}
+    cover = getattr(ctx.renderer, "cover", None)
+    if timeline.finished and cover:  # the picture to publish it with (workers/cover.py); none is no failure
+        try:
+            cover(timeline, request(ctx, state).product.name)
+        except Exception as e:  # noqa: BLE001
+            out["flags"] = [f"cover_failed:{type(e).__name__}"]
+    return out
 
 
 def qc(state: RunState, runtime: Runtime[RunContext]) -> dict:
@@ -310,6 +543,15 @@ def qc(state: RunState, runtime: Runtime[RunContext]) -> dict:
             try:
                 found = listen(result.path, lines)
                 wrong = [k for k, r in enumerate(found) if r["status"] != "ok"]
+                if wrong:  # heard again: one hearing varies, and a line dropped for nothing cut 红蔷迷梦 to 28 s once
+                    again = listen(result.path, [lines[k] for k in wrong])  # and not the next time (2026-12-04)
+                    wrong = [k for k, r in zip(wrong, again, strict=True) if r["status"] != "ok"]
+                for k in list(wrong):  # what the sound itself rules out (a cut in silence, words no cut is near)
+                    note = _verified(ctx, timeline, lines[k], found[k]["note"] or "")
+                    if note:
+                        found[k] = {**found[k], "note": note}
+                    else:
+                        wrong.remove(k)
                 # a middle line that came out wrong: the video without it, when that is long enough
                 better = _without_lines(ctx, req, plan, lines, wrong) if wrong else None
                 if better is not None and state.get("qc_round", 0) < ctx.limits.qc_rounds:
@@ -321,7 +563,8 @@ def qc(state: RunState, runtime: Runtime[RunContext]) -> dict:
                 checks.append(QCCheck(id="qc.heard", severity="fail", fix_by="human",
                                       detail=f"成片没能试听（{type(e).__name__}）：重跑一次"))
         checks += [QCCheck(id="qc.narration", severity="fail", fix_by="human", detail=f.partition(":")[2])
-                   for f in dict.fromkeys(state.get("flags", [])) if f.startswith(("narration:", "narration_unreviewed:"))]
+                   for f in dict.fromkeys(state.get("flags", [])) if f.startswith(("narration:", "narration_unreviewed:"))
+                   and still_said(f, plan)]
         checks += [QCCheck(id="qc.caption_breaks", severity="fail", fix_by="human",
                            detail=f"镜头 {s.seq} 的字幕没有按意思分段（字幕校对不可用）：重跑一次")
                    for s in plan.shots if s.cues_by == "code" and len(s.caption_cues) > 1]
@@ -388,6 +631,9 @@ def deliver(state: RunState, runtime: Runtime[RunContext]) -> dict:
     timeline = load(ctx, state, "timeline", Timeline)
     report = load(ctx, state, "qc", QCReport)
     waived = [f"{w}（理由：{decision.reason}）" for w in waivable_findings(ctx, state, plan)]
+    cover = PurePosixPath(result.path.replace("\\", "/")).with_name(f"cover_v{timeline.version}.jpg")
+    has_cover = getattr(ctx.renderer, "has", None)  # the render step writes it there (workers/pilot.cover)
     delivery = Delivery(run_id=req.run_id, video_path=result.path, plan_version=timeline.plan_version,
-                        timeline_version=timeline.version, qc_passed=report.passed, waived=waived)
+                        timeline_version=timeline.version, qc_passed=report.passed, waived=waived,
+                        cover_path=str(cover) if has_cover and has_cover(str(cover)) else None)
     return {"delivery": ctx.store.put("delivery", delivery), "status": "done"}

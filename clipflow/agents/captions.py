@@ -74,6 +74,9 @@ class CaptionAgent(Agent[CaptionInput, CaptionAnswer]):
         text = {x.seq: x.text for x in inp.lines}
         problems = []
         for x in out.lines:
+            if x.seq not in text:  # a line that was never asked about (architect's review F-01, 2026-12-05): ask again
+                problems.append(f"第 {x.seq} 句不在这次要校对的 {len(text)} 行里：只回答给到的行，序号照原样")
+                continue
             if not x.cues and len(_bare(text[x.seq])) > inp.max_chars:
                 problems.append(f"第 {x.seq} 句没有可用的分段：各段连起来必须和原句字数一样，每段不超过 {inp.max_chars} 个字")
             for a, b in zip(x.cues, x.cues[1:]):

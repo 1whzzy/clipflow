@@ -101,10 +101,18 @@ class Uploads:
                 return row
             target = self.storage.path(row["location"])
             part = _part(target)
-            if part.stat().st_size != row["bytes"]:
-                raise RuntimeError(f"upload {upload_id}: {part.stat().st_size} bytes on disk, {row['bytes']} expected")
-            digest = sha256_of(part)
-            part.replace(target)
+            if part.is_file():
+                if part.stat().st_size != row["bytes"]:
+                    raise RuntimeError(f"upload {upload_id}: {part.stat().st_size} bytes on disk, "
+                                       f"{row['bytes']} expected")
+                digest = sha256_of(part)
+                part.replace(target)
+            elif target.is_file() and target.stat().st_size == row["bytes"]:
+                # an earlier try renamed it and stopped before recording that (F-08): finish that one instead of
+                # leaving the upload 'receiving' for ever
+                digest = sha256_of(target)
+            else:
+                raise RuntimeError(f"upload {upload_id}: no file on disk for {row['bytes']} bytes")
             return conn.execute(
                 """UPDATE uploads SET status = 'complete', sha256 = %s, completed_at = now()
                    WHERE id = %s RETURNING *""", (digest, upload_id)).fetchone()

@@ -25,7 +25,7 @@ from .contracts import upload_refs
 from .ops import CheckRunner, Ops
 from .registry import APPS, Registry, UnknownWorkflow, check_decision
 from .tasks import Conflict, InvalidDecision, NotFound, StaleDecision, TaskRepository
-from .uploads import CHUNK_BYTES, Uploads, WrongOffset
+from .uploads import CHUNK_BYTES, MAX_CHUNK, Uploads, WrongOffset
 
 PUBLIC = ("id", "workflow_type", "workflow_version", "status", "outcome", "summary", "current_step", "progress",
           "error", "error_kind", "attempt", "cancel_requested", "created_by", "created_at", "started_at",
@@ -276,9 +276,15 @@ def create_app(repo: TaskRepository, registry: Registry, storage: LocalStorage, 
 
     @api.put("/api/v1/uploads/{upload_id}")
     async def put_chunk(upload_id: str, request: Request, offset: int = Query(ge=0)):
-        data = await request.body()
+        # read with a cap (architect's review F-07, 2026-12-05): request.body() took a body of any size into
+        # memory before uploads.append got to refuse it
+        data = bytearray()
+        async for piece in request.stream():
+            data += piece
+            if len(data) > MAX_CHUNK:
+                raise HTTPException(413, f"a chunk may be at most {MAX_CHUNK} bytes")
         try:
-            row = await run_in_threadpool(uploads.append, upload_id, offset, data)
+            row = await run_in_threadpool(uploads.append, upload_id, offset, bytes(data))
         except NotFound:
             raise HTTPException(404, f"no upload {upload_id}") from None
         except WrongOffset as e:  # resume from here
@@ -303,7 +309,8 @@ def main() -> None:  # pragma: no cover
     from .settings import PlatformSettings, read_env
 
     s = PlatformSettings.load()
-    feishu = FeishuSettings.from_env(read_env())
+    env = read_env()
+    feishu = FeishuSettings.from_env(env)
     pool = open_pool(s.database_url, s.schema)
     check(pool)
     repo = TaskRepository(pool, PostgresDispatcher(s.database_url, s.schema))
@@ -313,7 +320,7 @@ def main() -> None:  # pragma: no cover
     checks = CheckRunner(load_checks(), storage_root=s.files_dir).start()
     uvicorn.run(create_app(repo, Registry(), LocalStorage(s.files_dir), load_modules(), checks,
                            {"name": s.brand, "tagline": s.tagline}, feishu=feishu),
-                host="127.0.0.1", port=s.api_port)
+                host=env.get("FOUNDATION_API_HOST", "127.0.0.1"), port=s.api_port)
 
 
 if __name__ == "__main__":

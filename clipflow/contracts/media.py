@@ -17,6 +17,7 @@ class AssetRange(TimeRange):
     color: str | None = None
     quality: Literal["good", "ok", "bad"] | None = None
     confirmed: bool = False  # a human checked this tag
+    parts: list[str] = []  # what the clip shows, part by part (agents/parts.py); [] = not described
 
 
 class Asset(Contract):

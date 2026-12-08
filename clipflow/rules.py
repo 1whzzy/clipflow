@@ -46,6 +46,7 @@ class Bar:
 
     max_average_picture_ms: int = 2200
     max_picture_ms: int = 3600  # a phrase is never cut to shorten a picture
+    max_talking_ms: int = 20_000  # her picture while she talks on is held (2026-12-03 review; 野序逐光 holds 19 s)
     min_product_share: float = 0.2
     min_anchor_share: float = 0.35  # her on screen (the approved edit: 0.67), and the opening is her
     max_caption_chars: int = 14
@@ -84,6 +85,13 @@ class Rules:
     end_card: bool = False  # the product name / colours / price card over the last shot
     fade_out_ms: int = 500  # the video and its sound fade out over the last shot's final moment  # complaints that undercut the product, anywhere in a video
     finish: bool = True  # the house editing style (clipflow/finish.py) and its quality bar
+    # who the anchor is, for the tag the shop's editors put in the top corner: {name: {height, weight, top, bottom}}
+    # (cm, 斤, and how she calls her figure when showing a top / trousers or a skirt). No entry: no tag.
+    hosts: dict[str, dict] = field(default_factory=dict)
+    # who is on screen in each replay: {path or path prefix: host}. The product sheet names who launched the product,
+    # and its footage may come from another host's stream (奶芙蜜桃, sheet 颜颜, cut from 科科's 10.6, 2026-12-07)
+    replay_hosts: dict[str, str] = field(default_factory=dict)
+    progress_mascot: bool = True  # a small daisy walks along the bottom edge as the video plays, as theirs do
     bar: Bar = Bar()
     caption_fixes: dict[str, str] = field(default_factory=dict)  # ASR mishearings → the right words, in captions  # in a frame's action: not for the screen
     selling_point_priority: dict[str, list[str]] = field(default_factory=dict)

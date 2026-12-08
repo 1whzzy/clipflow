@@ -191,6 +191,8 @@ def split(store: LibraryStore) -> int:
             continue
         for seg in done:
             store.set_sentences(seg["id"], [SentenceRow(**x) for x in seg["sentences"]], seg["skipped"], "split")
+            if seg.get("quality") == "bad":  # its pictures mostly show another item (ingest.shows_other_item)
+                store.set_quality(seg["id"], "bad")
         kept, skipped = sum(len(x["sentences"]) for x in done), sum(x["skipped"] for x in done)
         print(f"{path}: kept {kept} sentences, skipped {skipped}")
     return 0

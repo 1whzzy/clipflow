@@ -10,6 +10,7 @@ busy transcribing) and stays loaded for the life of the process. Workers load it
 """
 import hashlib
 import math
+import os
 import threading
 from typing import Literal, Protocol
 
@@ -39,10 +40,13 @@ class E5Embedder:
                 from sentence_transformers import SentenceTransformer
 
                 device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
+                model_source = os.environ.get("CLIPFLOW_E5_MODEL_DIR") or E5_MODEL
                 try:  # from the local copy, without asking Hugging Face for updates (5 s, not 10-60 s)
-                    model = SentenceTransformer(E5_MODEL, device=device, local_files_only=True)
+                    model = SentenceTransformer(model_source, device=device, local_files_only=True)
                 except OSError:  # not downloaded yet
-                    model = SentenceTransformer(E5_MODEL, device=device)
+                    if model_source != E5_MODEL:
+                        raise
+                    model = SentenceTransformer(model_source, device=device)
                 if device == "cuda":
                     model = model.half()
                 self._model = model

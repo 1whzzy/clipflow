@@ -134,11 +134,147 @@ def dashes(mask: np.ndarray, out: np.ndarray) -> None:
         cv2.polylines(out, [np.round(pts * 8).astype(np.int32)], False, 255, 5, cv2.LINE_AA, 3)
 
 
+CUTOUT_VERSION = 5  # in the rendered pictures' cache key: change it when the cut-out is drawn differently
+STILL_LEAST, STILL_MOST = 0.02, 0.3  # of the frame a whole standing figure covers
+STANDING = 1.7  # height over width at least: head to feet, not a half-length close-up
+STILL_RING = 9  # how far out the dashed line runs round the still figure (pixels at its size)
+
+
+def whole_figure(mask: np.ndarray) -> bool:
+    """Her whole figure, standing: her head inside the frame, taller than wide."""
+    ys, xs = np.where(mask > 0.5)
+    if not len(ys):
+        return False
+    h, w = mask.shape
+    tall, wide = ys.max() - ys.min(), xs.max() - xs.min()
+    # her head inside the frame; her feet may touch its bottom (人间晚秋's room is framed so, 2026-12-07)
+    return STILL_LEAST < (mask > 0.5).mean() < STILL_MOST and tall > STANDING * wide and ys.min() > 0.03 * h
+
+
+SAME_OUTFIT = 0.45  # Bhattacharyya distance between the clothes' colours at most (0 the same, 1 nothing alike)
+
+
+def clothes(im: np.ndarray, soft: np.ndarray):
+    """The colours she wears: hue and saturation of the figure below her face (the top fifth is head and hair)."""
+    import cv2
+
+    m = (soft > 0.5).astype(np.uint8)
+    ys, _ = np.where(m)
+    if not len(ys):
+        return None
+    m[:ys.min() + (ys.max() - ys.min()) // 5] = 0
+    h = cv2.calcHist([cv2.cvtColor(im, cv2.COLOR_BGR2HSV)], [0, 1], m, [18, 8], [0, 180, 0, 256])
+    return cv2.normalize(h, h).flatten()
+
+
+NOTCH = 0.025  # of her height: notches narrower than this in her outline close
+HOLE_SHARE = 0.03  # an enclosed hole smaller than this share of her figure is a dip in the model's confidence
+
+
+def solid(soft: np.ndarray) -> np.ndarray:
+    """0..1 alpha of her: the segmenter's outline, with the holes it leaves inside large plain fabric filled. Its
+    confidence dips mid-skirt and mid-blouse, and a threshold made holes through them (一帘竹吟, 2026-12-07); a hole that
+    big is not a gap between her arm and body or her legs, which stay open."""
+    import cv2
+
+    hard = (soft > 0.45).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(hard)
+    if n < 2:
+        return np.zeros_like(soft)
+    body = (lab == 1 + st[1:, 4].argmax()).astype(np.uint8)
+    # a notch open to one side (at her waist, where blouse meets skirt) closes; the gap between her legs is wider
+    notch = max(5, round(body.shape[0] * NOTCH))
+    body = cv2.morphologyEx(body, cv2.MORPH_CLOSE, _disc(notch))
+    holes = 1 - body
+    n, lab, st, _ = cv2.connectedComponentsWithStats(holes)
+    area = body.sum()
+    for i in range(1, n):
+        x, y, w, h, size = st[i]
+        inside = x > 0 and y > 0 and x + w < body.shape[1] and y + h < body.shape[0]
+        if inside and size < HOLE_SHARE * area:
+            body[lab == i] = 1
+    edge = np.clip((soft - 0.3) / 0.3, 0, 1)  # the model's own soft edge where it is sure of its outline
+    return np.where(cv2.erode(body, np.ones((5, 5), np.uint8)) > 0, 1.0, edge * body).astype(np.float32)
+
+
+FILLED_AT_MOST = 0.01  # of her figure, filled in by `solid`: more, and the filling is likely the room behind her
+UNSURE_AT_MOST = 0.06  # of her figure, where the segmenter is unsure (0.2-0.8): more, and her outline is ragged
+
+
+def clean_edge(soft: np.ndarray, alpha: np.ndarray) -> bool:
+    """Is this cut-out of her clean: no stretch of the room around her kept (a gap between her arm and her body
+    filled in, a ragged outline)? The user saw bits of the background round the sticker (2026-12-07)."""
+    figure = float((alpha > 0.5).sum())
+    if figure == 0:
+        return False
+    filled = float(((alpha > 0.5) & (soft <= 0.5)).sum())
+    unsure = float(((soft > 0.2) & (soft < 0.8)).sum())
+    return filled <= FILLED_AT_MOST * figure and unsure <= UNSURE_AT_MOST * figure
+
+
+def still(cut, path, ffmpeg: str) -> tuple[list, tuple[int, int]]:
+    """([one (bgr, alpha)], corner): her whole figure from the first of `cut.in_ms`, `cut.other_ms` that shows it,
+    cut out by the person segmenter, with the dashed white line round it. Raises NoCutout."""
+    import cv2
+
+    from .segment import available, person
+
+    if not available():
+        raise NoCutout("no person segmenter (workers/segment.py)")
+    wears = None
+    if cut.outfit_ms is not None:  # what she has on at her lines: the still must show the same (一帘竹吟, 2026-12-07:
+        ref = _read(ffmpeg, path, cut.outfit_ms, 0.2, 5)  # the longest full-length run near was another jacket)
+        wears = clothes(ref[0], person(ref[0])) if len(ref) else None
+    for at in [cut.in_ms, *cut.other_ms]:
+        frames = _read(ffmpeg, path, at, 0.2, 5)
+        if not len(frames):
+            continue
+        im = frames[0]
+        soft = person(im)
+        if not whole_figure(soft):
+            continue
+        if wears is not None:
+            mine = clothes(im, soft)
+            if mine is None or cv2.compareHist(wears, mine, cv2.HISTCMP_BHATTACHARYYA) > SAME_OUTFIT:
+                continue
+        hard = (soft > 0.5).astype(np.uint8)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(hard)
+        if n < 2:
+            continue
+        keep = lab == 1 + st[1:, 4].argmax()  # her, not a hand or a hanger at the edge
+        soft = np.where(keep, soft, 0)
+        ys, xs = np.where(keep)
+        pad = 60
+        x0, x1 = max(0, xs.min() - pad), min(W, xs.max() + pad)
+        y0, y1 = max(0, ys.min() - pad), min(H, ys.max() + pad)
+        size = (round((x1 - x0) * cut.height / (y1 - y0)), cut.height)
+        margin = 20
+        box = (size[1] + 2 * margin, size[0] + 2 * margin)
+        inner = (slice(margin, -margin), slice(margin, -margin))
+        a, pic = np.zeros(box, np.float32), np.zeros((*box, 3), np.float32)
+        grown, ring = np.zeros(box, np.float32), np.zeros(box, np.uint8)
+        alpha = solid(soft[y0:y1, x0:x1])
+        if not clean_edge(soft[y0:y1, x0:x1], alpha):
+            continue
+        a[inner] = cv2.resize(alpha, size, interpolation=cv2.INTER_AREA)
+        pic[inner] = cv2.resize(im[y0:y1, x0:x1].astype(np.float32), size, interpolation=cv2.INTER_AREA)
+        grown[inner] = cv2.resize((alpha > 0.5).astype(np.float32), size, interpolation=cv2.INTER_AREA)
+        dashes(cv2.dilate(grown, _disc(STILL_RING)), ring)  # close round her, as the editors draw it
+        white = ring.astype(np.float32) / 255 * (1 - a)
+        both = a + white
+        pic = (pic * a[..., None] + 255 * white[..., None]) / np.maximum(both, 1e-3)[..., None]
+        return [(np.clip(pic, 0, 255).astype(np.uint8), both)], (round(cut.x - box[1] / 2), round(cut.bottom - box[0] + margin))
+    raise NoCutout("no moment shows her whole figure")
+
+
 def sequence(cut, path, ffmpeg: str) -> tuple[list, tuple[int, int]]:
     """([(bgr, alpha) per frame], (x, y) of their top left corner on the canvas). Raises NoCutout."""
     from concurrent.futures import ThreadPoolExecutor
 
     import cv2
+
+    if getattr(cut, "still", False):
+        return still(cut, path, ffmpeg)
 
     seconds = (cut.end_ms - cut.at_ms) / 1000
     plate = Plate(_read(ffmpeg, path, cut.plate_ms, 5, 2))

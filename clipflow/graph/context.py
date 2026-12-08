@@ -21,10 +21,31 @@ class Limits:
     frames_per_call: int = 12
     min_product_ms: int = 60_000  # a replay with less of the product than this: try the next one linked to it
     model_concurrency: int = 6  # parallel model calls per step (relay rate limit; V2.0 §3.4)
+    # reorder a take into the editors' order (nodes/take.arrange). Off: tried 2026-12-04 on 亦安时予, 一帘竹吟 and 寒屿清川,
+    # it made 一帘竹吟's chattier stretch pass the review and fail the listening check, and helped none of them
+    arrange_takes: bool = False
+    # a hook title written on the opening (titles + title_judge, 2-8 calls a video). Off 2026-12-04: the editors' cuts
+    # carry none (docs/EDIT_STUDY.md: 「正片里没有钩子标题」); the name goes on the cover (workers/cover.py)
+    hook_title: bool = False
     locate_lines_per_call: int = 600  # same chunk size as the prototype (run_job.CHUNK_LINES)
     locate_overlap_lines: int = 30  # neighbouring chunks share this many lines (about a minute of speech)
     phrases: bool = True  # cut in phrases from one short passage, as the published videos are (docs/EDIT_STUDY.md)
     tempo: float = 1.25  # her pace in the finished video (the published ones: 1.2-1.35)
+    # down to this when the narration is a little short for the video at `tempo` (video.fitted_tempo): a continuous
+    # stretch of her talk that the review kept 10 good sentences of was refused for being 2-4 s short (奶芙蜜桃,
+    # 一帘竹吟, 2026-12-07); just under the published range
+    min_tempo: float = 1.15
+    # the outfit sticker beside her (video.with_sticker): off. The user (2026-12-07) did not want it on every video, and
+    # some cut-outs kept bits of the room around her
+    sticker: bool = False
+    # the narration opens on her strongest sentence about the piece, from anywhere in the replay (slice.hook_front)
+    hook_front: bool = True
+    # ... and ends on her line that sums the piece up, from anywhere in the replay (slice.close_end)
+    close_end: bool = True
+    # ... and without the runs of her talk an editor would cut from the middle (slice.tighten_middle). Off: tried
+    # 2026-12-08 on 7 products, it cut a distinct selling point from 人间晚秋 (sending it to a weaker re-pick), tore a
+    # word in 红蔷迷梦, and couldn't cut 亦安时予's argument (too little of her talk left): worse on balance
+    tighten_middle: bool = False
     versions: int = 3  # complete narrations made side by side, the best of which is used (1: just one); 5 until
                        # 2026-12-02: every version is a cut call and is listened to, and the videos took too long
     try_on_opening: bool = True  # the first 3 s show the product worn under the hook, as the shop's editors open

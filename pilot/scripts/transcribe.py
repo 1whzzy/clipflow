@@ -57,6 +57,24 @@ def thin(rows, seconds):
     return seconds > 8 and sum(len(r["text"]) for r in rows) < 1.2 * seconds
 
 
+def rows_of(engine, extra, audio, start, language, words):
+    """One window's segments, their times moved onto the whole replay (`start` seconds in). At module level, all it
+    uses passed in: inside the loop it closed over that window's audio and start (architect's review F-09)."""
+    out = []
+    segments, info = engine.transcribe(audio, language=language, vad_filter=True, beam_size=5,
+                                       word_timestamps=words, **extra)
+    for seg in segments:
+        text = seg.text.strip()
+        if is_prompt_echo(text):  # Whisper repeating its prompt over music or silence
+            continue
+        row = {"start": round(seg.start + start, 2), "end": round(seg.end + start, 2), "text": text}
+        if words and seg.words:
+            row["words"] = [{"start": round(w.start + start, 2), "end": round(w.end + start, 2), "word": w.word}
+                            for w in seg.words]
+        out.append(row)
+    return out, info.duration
+
+
 def parse_windows(text):
     out = []
     for part in text.split(","):
@@ -122,30 +140,15 @@ def main():
                 engine, extra = model, {"initial_prompt": PROMPT}
             for (start, _end), wav in zip(windows, wavs, strict=True):
                 audio = load_wav(wav)
-
-                def rows_of(engine, extra):
-                    out = []
-                    segments, info = engine.transcribe(audio, language=args.language, vad_filter=True, beam_size=5,
-                                                       word_timestamps=args.words, **extra)
-                    for seg in segments:
-                        text = seg.text.strip()
-                        if is_prompt_echo(text):  # Whisper repeating its prompt over music or silence
-                            continue
-                        row = {"start": round(seg.start + start, 2), "end": round(seg.end + start, 2), "text": text}
-                        if args.words and seg.words:
-                            row["words"] = [{"start": round(w.start + start, 2), "end": round(w.end + start, 2),
-                                             "word": w.word} for w in seg.words]
-                        out.append(row)
-                    return out, info.duration
-
-                found, duration = rows_of(engine, extra)
+                found, duration = rows_of(engine, extra, audio, start, args.language, args.words)
                 if args.words and thin(found, duration):
                     # one chunk at a time with the prompt heard only the music (subtitle credits, or nothing)
                     # where the batched pass heard her: 10.31.5, 2026-11-30
                     from faster_whisper import BatchedInferencePipeline
 
                     again, _ = rows_of(BatchedInferencePipeline(model=model),
-                                       {"batch_size": 4, "without_timestamps": False, "initial_prompt": None})
+                                       {"batch_size": 4, "without_timestamps": False, "initial_prompt": None},
+                                       audio, start, args.language, args.words)
                     if sum(len(r["text"]) for r in again) > sum(len(r["text"]) for r in found):
                         found = again
                 rows += found

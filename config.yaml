@@ -27,7 +27,9 @@ video:
 # Editing rules the runner enforces (pilot/scripts/run_job.py). From the review of the first pilot video.
 rules:
   # The first sentence must make sense on its own: it may not start with one of these.
-  opening_connectives: [而且, 然后, 所以, 但是, 因为, 就是, 还有, 另外, 并且, 包括, 再说, 对, 那, 也是, 它也]
+  # 2026-12-04: 「但它颜色非常好看」 (奶芙蜜桃), 「其实我最开始穿衣服…」 (一帘竹吟) and 「你比如说你底下穿个打底裤」 (红蔷迷梦) opened
+  # videos mid-thought; the editors' openings name the piece first.
+  opening_connectives: [而且, 然后, 所以, 但是, 因为, 就是, 还有, 另外, 并且, 包括, 再说, 对, 那, 也是, 它也, 但, 其实, 你比如, 比如, 你像, 像这种, 包括]
   # Hesitation and filler: a segment containing these is rejected.
   # (2026-11-27 acceptance run: 「我觉得就是你就是去搭配一些那种…你像这种大派克」 got through.)
   hesitations: [那个什么, 怎么说呢, 就是那个, 这个那个, 嗯, 呃, 额, 啊这, 我觉得就是, 就是你就是, 你像这种, 那种那种]
@@ -58,7 +60,7 @@ rules:
   # (「也在弹幕上提醒我」「我先给你们开外套了」「晚一点给大家搭这一套」「我看一下有多少人」)
   live_room_phrases: [上链接, 先上, 上车, 拍一号, 扣1, 扣个1, 扣一, 老客, 下一个, 下一款, 截图, 福袋, 点关注, 直播间, 倒计时, 秒杀,
                       再开, 加单, 库存, 弹幕, 待会, 晚一点, 一会儿给, 给你们开, 给大家开, 先给你们, cue, 有多少人, 小黄车,
-                      购物车, 号链接, 改价, 上架, 刷新一下, 拍下, 主页]
+                      购物车, 号链接, 改价, 上架, 刷新一下, 拍下, 主页, 先开, 开这个颜色, 今天先开]  # 先开: 「今天我先开这个颜色」 (亦安时予, 2026-12-04)
   # The anchor's numbering. Cut out of the list, it points at points the viewer never hears
   # (2026-11-27: 「…它是发糯的这是第一点」).
   # What the 画面理解 Agent may describe in a frame that makes a sentence voice only in the knowledge
@@ -86,12 +88,18 @@ rules:
   list_markers: [这是第一点, 这是第二点, 这是第三点, 第二点就是, 第三点就是, 第一个就是, 第二个就是]
   caption_cue_chars: 12    # one phrase at a time (the approved edit: 2-11 characters); longer lines are split
   finish: true             # the house editing style on every video (clipflow/finish.py)
+  # Populate these maps in the local configuration to enable host tags.
+  hosts: {}
+  replay_hosts: {}
+
+  progress_mascot: true    # a small daisy walks along the bottom edge as the video plays
 
 # The bar every video must reach before it can be approved: the edit approved on 2026-11-30
 # (pilot/edits/人间晚秋: 22 pictures in 32.6 s, longest 2.7 s), with a little room.
 quality_bar:
   max_average_picture_ms: 3200  # phrases stay whole
-  max_picture_ms: 4800
+  max_picture_ms: 4800  # anything but her picture while she talks on
+  max_talking_ms: 20000  # that one is held while she makes one point (2026-12-03 review)
   min_product_share: 0.0
   min_anchor_share: 0.35
   max_caption_chars: 14

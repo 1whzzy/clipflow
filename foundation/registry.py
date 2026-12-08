@@ -65,9 +65,9 @@ MODULES: dict[str, str] = {
 # Long-running services of a business module, started and supervised by `python -m foundation.dev` next
 # to the workers: name → the arguments after `python`.
 SERVICES: dict[str, list[str]] = {
-    # Paused 2026-11-28 at the user's request until the model relay has credit again. To turn it back on,
-    # restore this line and restart `python -m foundation.dev`:
-    # "intake-watch": ["-m", "workflows.watch", "material"],  # new replays / footage / product sheets → library
+    # Paused 2026-11-28 until the relay had credit again; back on 2026-12-04, every 5 min (asked: automatic, polling
+    # not too often), with ingestion on the cheaper model and the picture search (clipflow/ingest.py).
+    "intake-watch": ["-m", "workflows.watch", "material", "--every", "300"],  # new replays / footage / sheets → library
 }
 
 CHECKS: dict[str, str] = {

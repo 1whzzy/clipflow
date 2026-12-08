@@ -7,15 +7,10 @@ Turns a product and its footage into a finished vertical selling video for Douyi
 | `clipflow/` | V2.0 workflow on LangGraph + LangChain: 18 nodes, 8 agents. Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). |
 | `foundation/` | The base platform: tasks, separate worker processes, leases, human review and resume, status, delivered files. Design: [docs/PLATFORM_DESIGN.md](docs/PLATFORM_DESIGN.md) |
 | `workflows/` | Workflows that run on the platform: `clip` (Clipflow behind an adapter), `ingest` (a replay or product footage into the material library), `report` (a model drafts a document, a person reviews it) and `echo` (a tiny one for tests) |
+| `tests/` | 229 tests: Clipflow on fakes built from a real run, the platform against Postgres (one suite run unchanged on every workflow), crash-safe rendering with the real ffmpeg |
 | `pilot/` | The working slice-mode prototype (`run_job.py`), to be wrapped by `clipflow/workers/pilot.py` |
 | `config.yaml` | Paths, output spec and the rule library |
-| `examples/` | Sample product and job files for local setup |
-
-## Review materials
-
-- [Business overview](短视频带货剪辑项目业务说明.docx)
-- [V2.0 technical workflow](技术方案V2.0流程图续图.png)
-- [Platform design in Chinese](docs/PLATFORM_DESIGN.zh.md) and [acceptance record](docs/ACCEPTANCE_2026-11-27.md)
+| `products/`, `jobs/` | Product sheets and prototype job files |
 
 ## Setup
 
@@ -25,13 +20,13 @@ Turns a product and its footage into a finished vertical selling video for Douyi
 
 Copy `.env.example` to `.env` and fill in the gateway and database values. Never commit `.env`.
 
-## Verification
+## Tests
 
-The development workspace passed 219 tests. See [the acceptance record](docs/ACCEPTANCE_2026-11-27.md) for recovery, load and video checks. Test files are kept in the development workspace.
+```powershell
+.\.venv\Scripts\python.exe -m pytest
+```
 
 ## Run a real job
-
-Copy a sample job and product from `examples/` to local `jobs/` and `products/`, then set their paths to available media.
 
 ```powershell
 .\.venv\Scripts\python.exe -m clipflow.run jobs\示例裤A-001.yaml
@@ -51,27 +46,49 @@ Serves `/api/v1/runs` on http://127.0.0.1:8000; interactive docs at http://127.0
 
 ```powershell
 .\.venv\Scripts\python.exe -m foundation.db migrate
-.\.venv\Scripts\python.exe -m foundation.dev          # API + one worker per type; open http://127.0.0.1:8100/
+.\.venv\Scripts\python.exe -m foundation.dev          # API + one worker per type; open http://127.0.0.1:1118/
+.\.venv\Scripts\python.exe -m workflows.batch --each 2   # many videos at once, for testing (the platform must be running)
 ```
 
 The site opens on the platform's home: what waits for you, the apps, and the platform's state. Video
 editing is one app (带货视频剪辑: new clip, register material, 素材库, its tasks) beside 文档起草; apps are
 listed in `foundation/registry.py` (`APPS`), and the platform's name comes from `FOUNDATION_BRAND` in `.env`.
 
-The look follows Yuxi's web client (github.com/xerrors/Yuxi, MIT): a sidebar with 新建任务, the pages and
-the recent tasks (those waiting for you first), and each task shown as a conversation with the agent: your
-request on the right, its steps as collapsible rows, its questions to you as approval cards, its files at the end.
+The look is a calm, document-like one (warm neutral canvas, white surfaces, one accent colour) and makes
+the platform read as a home for several workflows: the sidebar has 新建任务, 首页 / 我的待办 / 全部任务, the
+apps (each with its own colour and its waiting count, plus a "更多应用接入中" slot) and the recent tasks; the
+home page starts with "今天要做什么？" and one card per app. All plain files in `foundation/web/`, no build.
 
-Pages, in Chinese for the editors: the task list (filter "待审核" for what waits on you), a form for a new
-clip task (slice or material mode), and a task page with progress, the review screens and downloads:
+The video app is made for the business team to use at a glance: plain words (no shot types, versions,
+LUFS or task ids), one big button for the expected next step, and detail only when asked for. It follows
+the spec's user flow (V2.0 需求规格 3.1, 5.2–5.5): a person acts only at submit, 确认方案 (can be switched
+off) and 审核成片.
 
-- **确认分镜**: the shots with their lines and captions; must-fix items in red, waivable ones in yellow.
-  Approve, reject, or edit (change a caption, pick an alternate clip, delete a shot) and submit the edits.
-- **审核成片**: the rendered video to watch, the QC results and the same shot table.
-- **找不到商品**: give a rough time range in the replay, or cancel.
+- **The app's page**: one big "剪一条新视频" button, "等你处理" (what needs you, in words: 等你确认方案 /
+  等你审核成片 …) and "最近的视频". The full task list with filters is one link away (`#/app/video/all`);
+  素材库 and 登记新素材 are small links at the bottom.
+- **剪一条新视频**: three questions: 卖哪一款 (suggestions from the library), 从哪里剪 (直播回放 / 商品实拍;
+  the replay is found automatically, "换一场" picks one from the library's registered replays via
+  `GET /api/v1/library/assets?kind=replay&product=…`; for 商品实拍 an optional voice-over script and a
+  "这是定稿" tick), 剪多长 (短 / 中 / 长). Everything else is under 更多选项.
+- **A video's page**: four steps (提交 → 确认方案 → 审核成片 → 完成) and one big status card in plain words
+  ("在挑主播讲得最好的话…", "一般 3–5 分钟"); when done, the video and a big "下载视频" button. The
+  processing log is folded away.
+- **确认方案** reads like a script: numbered lines and their length, a one-line verdict, problems shown on
+  their line (red = must fix, amber = please look), notes folded away. Click a line to change its
+  subtitle, swap the picture or delete it. The big button is "确认，开始出片"; once something is
+  changed it becomes "按修改重新生成（N 处）". Open warnings ask for a one-line reason only when you
+  confirm; "不做这条了" (with a reason) is a small link.
+- **审核成片**: the video in a phone frame; "这条视频可以交付吗？" with one check line and a big "没问题，
+  交付" button; clicking a line jumps the video there and opens its edits (subtitle, picture, cut points
+  with ± 0.5 s buttons up to ±2 s, delete). Only the changed shots are re-rendered.
+
+Other workflows keep the conversation view (your request on the right, the agent's steps as collapsible
+rows, its questions as approval cards, its files at the end):
+
+- **找不到商品** (a clip task's extra question): give a rough time range in the replay, or cancel.
 - **审核文档** (`report`): approve, edit the text, write comments and have it rewritten, or reject;
   the approved text downloads as Markdown.
-
 - **确认入库片段** (`ingest`): where a replay sells which product, with the anchor's own words; play
   each from its start, correct times or products, drop or add segments, then confirm.
 - **素材库**: pick a product and get every processed segment of it, with its file and time range.
@@ -94,20 +111,84 @@ Any other workflow gets a new-task form drawn from its input model and the gener
 部署给试点人员前需确认可访问的素材目录和服务进程的文件权限。
 四项飞书配置全空时，工作台保留原有的本机调试方式。
 
-## Material library (phase 4)
+## Knowledge base (RAG)
 
 ```powershell
+.\.venv\Scripts\python.exe -m clipflow.knowledge import      # the two reference libraries (.xlsx in this folder)
+.\.venv\Scripts\python.exe -m clipflow.knowledge index       # embed what has no vector yet (GPU)
+.\.venv\Scripts\python.exe -m clipflow.knowledge search "显瘦不卡裆" --product 温润素言
+.\.venv\Scripts\python.exe -m clipflow.knowledge search "开头怎么抓人" --cases --category 裤子
+.\.venv\Scripts\python.exe -m clipflow.knowledge stats
+```
+
+Two kinds of documents, in Postgres (schema `library`, migration 004) with pgvector:
+
+- **sentences**: what anchors said about each product in our replays, one row per sentence (see
+  Material library below). Embedded as soon as a replay is filed.
+- **cases**: the team's reference libraries, one row per top video: 爆款拆解素材库 (hook type and copy,
+  selling points, scene, pain point, script, GMV) and 优秀切片文案库 (opening copy and its type, IP,
+  GMV). Cleaned on import: template, empty and "视频丢失" rows dropped, links and GMV made plain, hook
+  types normalized; who recorded a row is not kept. 855 of 1,168 rows are usable.
+
+**Retrieval** is hybrid: by meaning (multilingual-e5-large vectors, computed on this machine's GPU,
+HNSW index) and by wording (pg_trgm), merged by reciprocal rank fusion, with filters (product, topic,
+stands on its own; category, hook type) inside both searches. `GET /api/v1/library/search?q=…&kind=
+sentence|case` serves it to the workbench.
+
+**Generation** uses it in every clip run: 卖点匹配 gets the most similar top videos of the category as
+evidence it may cite (`case:…`), and 脚本生成 (slice mode) gets the category's best-selling openings as
+style references for picking the anchor's own opening line (prompt `select_quotes.v3`). Without the
+database or before the import, runs go on without references.
+
+Postgres runs from `docker/postgres/Dockerfile` (the official postgres:18 plus pgvector), not a
+prebuilt pgvector image: those carry another Postgres minor version or OS than the data.
+
+## Material library (phase 4)
+
+New replays, footage and product sheets are picked up by themselves: `python -m foundation.dev` runs the
+intake watcher (`workflows/watch.py`, see `docs/INTAKE.md`) next to the workers. By hand:
+
+```powershell
+.\.venv\Scripts\python.exe -m workflows.watch --once --dry-run          # what the watcher would file now
 .\.venv\Scripts\python.exe -m clipflow.library migrate                 # the library's tables (schema `library`)
+.\.venv\Scripts\python.exe -m clipflow.library assess                  # judge voice and picture of filed sentences
+.\.venv\Scripts\python.exe -m clipflow.library stale                   # products whose sheet changed since `prepare`
 .\.venv\Scripts\python.exe -m workflows.ingest scan material            # register every new or changed file
 .\.venv\Scripts\python.exe -m workflows.ingest scan material --every 600  # keep watching the folder
-.\.venv\Scripts\python.exe -m clipflow.library find 示例裤A              # what the library has for a product
+.\.venv\Scripts\python.exe -m workflows.ingest scan material --no-review --again kb1  # everything again, no review
+.\.venv\Scripts\python.exe -m clipflow.library find 温润素言              # what the library has for a product
+.\.venv\Scripts\python.exe -m clipflow.library sentences 温润素言         # its sentences, with their topic
+.\.venv\Scripts\python.exe -m clipflow.library split                     # split replays filed before sentences existed
 ```
 
 Or upload a file in the workbench (新建任务 → 素材入库 → 上传文件): it is sent in chunks and resumes after
 a dropped connection. `material/<款名>/<颜色>/*.mov` is product footage; any other video is a replay, searched for every
 product in `products/`. A replay's segments wait for a person to confirm them (确认入库片段); footage
-is filed at once. Clip runs then use the confirmed segments and the tagged footage. Design: §14 of
+is filed at once. `--no-review` files replays without a person (unconfirmed, still used by clip runs when no
+confirmed stretch exists); `--again <tag>` processes every file once more (e.g. after new product sheets).
+Footage is queued ahead of replays (priority 10): it takes seconds, and a replay's voice-only lines need it.
+For more throughput, start extra workers: `python -m foundation.worker --types ingest` (one task each).
+
+Once confirmed, each selling stretch is filed **sentence by sentence** (the knowledge base's sentence
+library, table `library.sentences`): the stretch's clauses are cleaned (repeats dropped, gaps in the
+word timestamps filled from the line transcript), the 逐句筛选 task of 商品定位 joins them into sentences
+(Whisper gives commas, not full stops) and labels each one, and only the sentences about this product
+are kept, each with a topic (开场引入, 痛点, 面料, 版型, 颜色, 尺码, 上身效果, 搭配场景, 做工细节, 价格优惠,
+促单, 其他) and whether it stands on its own. Chat, comments and other items are skipped and counted.
+`GET /api/v1/library/sentences?product=…&topic=…&complete=true` lists them with file and time range.
+Each kept sentence also gets a **picture verdict** from the frames under it (画面理解, 2 s grid):
+`good` (product clearly in view), `ok` (partly), `bad` = voice only (product mostly out of view, or the
+frame shows a distraction from `picture_distractions` in config.yaml: eating, the phone …), `unknown`.
+A bad picture never drops a sentence. Sentences only about price, links, stock or "buy now"
+(topic 价格优惠 / 促单) are left out; one that also explains a feature is tagged by that feature and kept. So the reviewer only checks *which product* and *when*, not the
+picture (the confirm page says so). `search --on-screen` / `on_screen=true` keeps only good and ok.
+On the 11.10 (2) replay: 10 stretches → 169 sentences kept (32 good, 107 ok, 30 voice only), 49
+skipped, in about 3 minutes. Clip runs then use the confirmed segments and the tagged footage. Design: §14 of
 [docs/PLATFORM_DESIGN.md](docs/PLATFORM_DESIGN.md).
+
+To click through the pages without the model gateway, `.\.venv\Scripts\python.exe tests\workbench_demo.py [some.mp4]`
+runs Clipflow on its test fakes on http://127.0.0.1:8101/ (product 示例裤A), and `report` with a stand-in
+for the model.
 
 **运行状态** shows each queue, which worker processes are alive, and plain warnings (e.g. clip tasks
 queued but no clip worker running); the browser tab shows how many tasks wait for review. It also
@@ -134,7 +215,7 @@ Postgres must be running (below). `migrate` creates or upgrades the tables; then
 ```powershell
 .\.venv\Scripts\python.exe -m foundation.db migrate
 .\.venv\Scripts\python.exe -m foundation.worker --types clip,echo
-.\.venv\Scripts\python.exe -m foundation.api          # http://127.0.0.1:8100/docs
+.\.venv\Scripts\python.exe -m foundation.api          # http://127.0.0.1:1118/docs
 ```
 
 A clip task's input is a Clipflow `RunRequest` without `run_id` (the task id is used); it pauses at
@@ -152,5 +233,5 @@ A clip task's input is a Clipflow `RunRequest` without `run_id` (the task id is 
 docker compose up -d
 ```
 ```powershell
-docker compose ps postgres
+.\.venv\Scripts\python.exe pilot\scripts\check_db.py
 ```

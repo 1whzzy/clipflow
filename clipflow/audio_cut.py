@@ -33,8 +33,9 @@ FRAME_MS = 10
 ONSET_DB = 16  # within this of the quote's level: speaking (soft initials such as s/sh/f included)
 QUIET_DB = 20  # this far below it: quiet (pauses, decays, most breaths)
 HOLD = 4  # frames a decay must stay quiet to count as ended
-LEAD_MS = 30  # cut this long before the onset
-AIR_MS = 30  # and this long into the quiet after the last syllable
+LEAD_MS = 50  # cut this long before the onset
+AIR_MS = 70  # and this long into the quiet after the last syllable (30 + 30 left 60 ms of silence at a join, under
+# the 64-96 ms the editors' pauses usually are, 2026-12-03)
 SEARCH_BACK_MS = 500  # how far before the first word's timestamp the onset may be
 SEARCH_ON_MS = 700  # how far after the last word's timestamp the decay may run
 

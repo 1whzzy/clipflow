@@ -12,7 +12,9 @@ import re
 from difflib import SequenceMatcher
 
 PUNCT = re.compile(r"[\s，。！？、,.!?；;：:“”\"'…~～%％]")
-FILLERS = set("呢啊吧呀嘛哈哦嗯呃哎诶啦的了")  # one of these more or less at an edge is how she talks, or a mishearing
+FILLERS = set("呢啊吧呀嘛哈哦嗯呃哎诶啦的了哇")  # 哇: 「哇我这个德绒太舒服了」 failed 温润素言 (2026-12-03)
+SOFT_STARTS = ("然后", "所以", "而且", "但是", "因为", "就是", "那个", "那", "对")  # a line that loses one of these at its
+# start still says all it means (「然后你外边搭大衣也行」 → 「你外边搭大衣也行」, 奶芙蜜桃 2026-12-03): not a fault  # one of these more or less at an edge is how she talks, or a mishearing
 VOTES = 2  # this many hearings must agree on stray words before a cut is moved
 SAME = str.maketrans("他她祂妳您裏裡麼這個來說對過還沒會們時後為買", "它它它你你里里么这个来说对过还没会们时后为买")
 INVENTED = ("请不吝点赞", "明镜与点点", "点点栏目", "字幕", "独播剧场", "television", "请使用简体中文", "以下是")
@@ -99,11 +101,18 @@ class Verdict:
         self.clipped_start = min((c.clipped_start for c in known), key=len, default="")
         if self.clipped_start and _has(h[:len(self.clipped_start) + 4], self.clipped_start):
             self.clipped_start = ""
+        if self.clipped_start in SOFT_STARTS:
+            self.clipped_start = ""
         self.clipped_end = min((c.clipped_end for c in known), key=len, default="")
         if self.clipped_end and _has(t[max(0, len(t) - len(self.clipped_end) - 4):], self.clipped_end):
             self.clipped_end = ""
         near = Compared(line, "".join(w for w, a, b in around if a >= start - 80 and b <= end + 80))
         self.inside = _both([c.inside for c in known] + ([near.inside] if near.known else []))
+        # words "not said" that a hearing has word for word, where they belong in the line, were said: the other
+        # hearings dropped them (一帘竹吟, 2026-12-07: 「这多好看了」 after a 0.6 s drawl, heard by one hearing of three;
+        # the hearings are prompted with nothing of the line, so one can't have copied it)
+        said_by = [plain(x) for x in whole] + [plain("".join(w for w, _, _ in around))]
+        self.inside = [(a, b) for a, b in self.inside if b or not _heard_in_place(n, plain(a), said_by)]
         self.torn = torn_word(n, around, start, end) if known else ""
 
     @property
@@ -126,6 +135,15 @@ class Verdict:
                 for a, b in self.inside]
         out += [f"断在词中间「{self.torn}」"] if self.torn else []
         return "；".join(out)
+
+
+def _heard_in_place(line: str, words: str, hearings: list[str]) -> bool:
+    """Does a hearing have these words of the line together with what comes just before them in the line?"""
+    at = line.find(words)
+    if not words or at < 0:
+        return False
+    with_before = line[max(0, at - 2):at + len(words)]
+    return len(with_before) >= 3 and any(with_before in h for h in hearings)
 
 
 def _both(found: list[list[tuple[str, str]]]) -> list[tuple[str, str]]:

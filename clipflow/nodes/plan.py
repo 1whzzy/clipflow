@@ -225,16 +225,60 @@ GENERIC_CLOSEUPS = ("detail_fabric", "hanging", "flat_lay", "detail_fit")  # the
 STYLING_CLOSEUPS = ("flat_lay",)  # flat-lays are often the outfit laid out: the coat with the trousers
 
 
-def _find(ctx: RunContext, product: str, colors: list[str], kind: str | None, ms: int, named: str | None) -> list:
+# What she says → the parts a clip must show (agents/parts.PARTS). A line about the collar got whichever detail clip
+# came first in the table, the hem as likely as the collar (2026-12-04): clips are ranked by the parts they show.
+PART_WORDS = {
+    "领口": ("领子", "领口", "圆领", "V领", "v领", "翻领", "领型", "娃娃领", "高领", "船领"),
+    "袖口": ("袖口", "袖子", "喇叭袖", "泡泡袖"), "袖子": ("袖子", "袖型", "落肩"),
+    "下摆": ("下摆", "衣摆", "开叉"), "纽扣": ("扣子", "纽扣", "珍珠扣", "牛角扣", "猪皮扣", "排扣"),
+    "拉链": ("拉链", "双拉头"), "口袋": ("口袋",), "帽子": ("帽子", "连帽", "帽型"),
+    "腰头": ("腰头", "松紧腰", "腰带", "腰围"), "裤脚": ("裤脚", "裤腿", "微喇", "喇叭"),
+    "面料纹理": ("面料", "料子", "手感", "纹理", "毛感", "绒感", "质感", "纱线", "摸起来", "摸在手里"),
+    "花边": ("花边", "蕾丝", "钩花"), "背面": ("背后", "后背", "背面"), "印花": ("印花", "图案", "刺绣"),
+    "内里": ("内里", "磨毛", "里布"),
+}
+
+
+def wanted_parts(words: str) -> set[str]:
+    """The parts a line talks about."""
+    return {part for part, said in PART_WORDS.items() if any(w in (words or "") for w in said)}
+
+
+def footage_rank(found: list, wanted: set[str]) -> list:
+    """`found` with the clips that show the most of `wanted` first; among those, the ones whose main subject it is (the
+    describer lists the most prominent part first) and the most focused (fewer other parts in view): a collar close-up
+    before a whole flat-lay that has the collar in it. Stable: the library's order among equals."""
+    if not wanted:
+        return found
+
+    def key(f):
+        parts = f[1].parts or []
+        return -len(wanted & set(parts)), parts[0] not in wanted if parts else True, len(parts)
+
+    return sorted(found, key=key)
+
+
+def _find(ctx: RunContext, product: str, colors: list[str], kind: str | None, ms: int, named: str | None,
+          words: str = "") -> list:
     """The library's footage; when the line names a colour, only footage of that colour (the library
     drops its colour filter when no footage carries the names asked for: right for the product's own
-    colours, wrong for a colour the anchor names)."""
+    colours, wrong for a colour the anchor names). When `words` name parts (PART_WORDS), the clips that show them come
+    first, of any shot type: a collar close-up filed as hanging beats a hem close-up filed as detail_fit."""
     from ..workers.pilot import _same_color
 
-    found = ctx.library.find(product, colors, kind, ms)
-    if named:
-        found = [f for f in found if f[1].color and _same_color(f[1].color, named)]
-    return found
+    def library(k):
+        got = ctx.library.find(product, colors, k, ms)
+        return [f for f in got if f[1].color and _same_color(f[1].color, named)] if named else got
+
+    found = library(kind)
+    wanted = wanted_parts(words)
+    if not wanted:
+        return found
+    showing = [f for f in footage_rank(library(None), wanted) if wanted & set(f[1].parts or [])]
+    if not showing:
+        return found
+    keys = {(a, r.start_ms) for a, r in showing}
+    return showing + [f for f in found if (f[0], f[1].start_ms) not in keys]
 
 
 def closeup_footage(ctx: RunContext, product, shot, worn_ok: bool = False, generic: bool = False) -> list:
@@ -253,7 +297,7 @@ def closeup_footage(ctx: RunContext, product, shot, worn_ok: bool = False, gener
     colors = [named] if named else product.colors
     kinds = STYLING_CLOSEUPS if styling else closeup_kinds(line) or (GENERIC_CLOSEUPS if generic else ())
     for kind in kinds:
-        if found := _find(ctx, product.name, colors, kind, shot.duration_ms, named):
+        if found := _find(ctx, product.name, colors, kind, shot.duration_ms, named, line):
             return found
     return []
 
@@ -265,7 +309,7 @@ def with_insert(ctx: RunContext, product, shot, live: Speech, used: list) -> Sho
     if shot.duration_ms < INSERT_FROM_MS:
         return None
     cut = min(2500, max(1500, shot.duration_ms * 35 // 100))
-    found = closeup_footage(ctx, product, shot, worn_ok=True, generic=shot.duration_ms >= GENERIC_FROM_MS)
+    found = closeup_footage(ctx, product, shot, worn_ok=True, generic=False)  # only for what the line names (2026-12-04)
     # an unused clip; else a later stretch of one already on screen (the same angle, another moment)
     options = [(a, r.start_ms) for a, r in found if r.end_ms - r.start_ms >= cut]
     options += [(a, r.start_ms + k * cut) for a, r in found for k in range(1, 4) if r.start_ms + (k + 1) * cut <= r.end_ms]
@@ -283,18 +327,23 @@ def with_insert(ctx: RunContext, product, shot, live: Speech, used: list) -> Sho
 # 2026-11-30, the shop's own finished videos: a shot every 1.6 s on average (0.7-3.1 s), the voice
 # running straight across the cuts; a detail named → that detail in close-up, styling → the anchor
 # wearing it, otherwise her own picture. Ours held one live picture for 6-8 s, which read as rigid.
-BEAT_MS = (1200, 2600)  # shortest and longest beat: a whole gesture (the published videos: 2-3 s a picture)
+BEAT_MS = (1700, 2600)  # shortest and longest beat: a whole gesture (the published videos: 2-3 s a picture). 1700
+# (1.36 s at 1.25x), 2026-12-04: two of the three reference edits never show a picture under 1.7 s; ours flashed 0.8-1 s close-ups
 BEATS_FROM_MS = 2400  # a line at least this long is split into beats
-MAX_PICTURE_MS = 3200  # two phrases share a picture only up to this
+MAX_PICTURE_MS = 3800  # two phrases share a picture only up to this (3 s at 1.25x; 3200 left 0.7-1 s stubs once
+# BEAT_MS[0] was 1700, 2026-12-04: the editors average 3.2 s a picture)
 OPENING_BEAT_MS = 1700  # the opening's first beat: her, saying the hook, long enough to register
 NOT_LIVE_IN_A_ROW = 2  # then back to her own picture for a beat
 STEPS_OUT_MS = 500
 MIN_PHRASE_MS = 400
 COLOR_WORDS = ("颜色", "色系", "色调", "这个色")
 APART_MS = 3000  # replay pictures come from moments at least this far apart
-FOOTAGE_MIX = (0.15, 0.25, 0.35)  # separately shot product footage in a video: one leans on the stream, another on it
+FOOTAGE_MIX = (0.05, 0.10, 0.15)  # separately shot product footage in a video: one leans on the stream, another on it
+# 2026-12-04: the reference edits keep her on screen 94-100 % of the time (0-6 % without her); ours spent 9-31 % on
+# product close-ups (0.15-0.35 here, after the shop's older edits). Close-ups now come where she names a detail
+# (PART_WORDS ranks them), so fewer are needed
 SAME_OUTFIT_MS = 900_000  # other replay pictures come from this near: the same outfit and light
-FOOTAGE_SHARE = 0.15  # product close-ups (the approved edit: 0.33; the bar: rules.bar.min_product_share)
+FOOTAGE_SHARE = 0.0  # close-ups dealt in when none was seen for a while: none (the references stay on her)
 SPEED_ROOM = 1.38  # a 22 fps replay picture played at 30 uses up to this much more footage
 PAIRING_WORDS = ("搭", "配")  # what to wear it with; the other styling words are about how it looks on
 
@@ -383,6 +432,41 @@ def without_silence(ctx: RunContext, asset_id: str, window: tuple[int, int]) -> 
         if b >= window[1] - 60 and window[1] - a > EDGE_SILENCE_MS:
             end = a + 300
     return (start, end) if end - start >= 800 else window
+
+
+UNSAID = re.compile(r"^字幕里的「(.+?)」没有说$")
+CAPTION_GAP = r"[\s，,。、！!？?；;：:…~～]*"
+PIECE_SEP = "\N{SYMBOL FOR UNIT SEPARATOR}"  # between caption pieces while words are taken out across them
+
+
+def unsaid_out(shot):
+    """The shot with caption words she didn't say taken out of its caption, when that is all the listening found wrong
+    (two hearings agree, edges.Verdict.inside). The transcript put 「不能包，就是」 in 亦安时予's opening line; the caption
+    showed words nobody hears, and the line could not be dropped (2026-12-07). Her sound is not touched."""
+    if shot.heard != "bad" or not shot.heard_note:
+        return shot
+    found = [UNSAID.match(p) for p in shot.heard_note.split("；")]
+    if not all(found):
+        return shot  # something else is wrong too: the cut, a clipped word
+    caption, joined = shot.caption, PIECE_SEP.join(shot.caption_cues)
+    for m in found:
+        pattern = CAPTION_GAP.join(re.escape(ch) for ch in m.group(1))
+        if not re.search(pattern, caption):
+            return shot  # the caption says it otherwise (proofread): leave it to a person
+        caption = re.sub(pattern, "", caption, count=1)
+        # in the pieces as one: the words may run across two of them; the boundaries they held stay
+        piece = ("[" + PIECE_SEP + CAPTION_GAP[1:]).join(re.escape(ch) for ch in m.group(1))
+        joined = re.sub(piece, lambda x: PIECE_SEP * x.group(0).count(PIECE_SEP), joined, count=1)
+    cues = [c for c in joined.split(PIECE_SEP) if c.strip("，,。、 ")] if shot.caption_cues else []
+    merged: list[str] = []
+    for c in cues:  # a piece left one character long goes with the next: 「你」 alone flashed by
+        if merged and len(merged[-1].strip("，,。、 ")) < 2:
+            merged[-1] = merged[-1].strip("，,。、 ") + c
+        else:
+            merged.append(c)
+    cues = merged
+    return shot.model_copy(update={"caption": caption.strip("，, "), "caption_cues": cues, "heard": "fixed",
+                                   "heard_note": "字幕删去没说的「" + "」「".join(m.group(1) for m in found) + "」"})
 
 
 def settle(ctx: RunContext, plan: Plan, heard: dict) -> tuple[dict, dict]:
@@ -603,7 +687,7 @@ def beat_pictures(ctx: RunContext, req, shot, live: Speech, clauses: dict, tags:
                     continue  # this video's share of product footage is used up
                 if (color is None or not (named or sure)) and len(product.colors) > 1 and any(w in words for w in COLOR_WORDS):
                     continue  # she talks about one of several colours, and which one isn't known
-                found = _find(ctx, product.name, [color] if color else product.colors, want, ms, color)
+                found = _find(ctx, product.name, [color] if color else product.colors, want, ms, color, words)
                 got = _unused(found, ms, used)
                 if got:
                     return ClipRef(asset_id=got[0], in_ms=got[1], out_ms=got[1] + ms), want or "footage"
@@ -673,8 +757,10 @@ def beat_pictures(ctx: RunContext, req, shot, live: Speech, clauses: dict, tags:
 # posing or turning, in 2-6 pictures of 0.4-1.7 s, the hook running across them as a voice-over; only then
 # her, talking. Ours opened on 1.7 s of her talking, often holding the product, which didn't draw anyone in.
 TRY_ON_MS = 3000  # how long the opening shows the product worn before her own picture
-TRY_ON_PICTURE_MS = 1000  # each picture of it
-TRY_ON_MIN = 2  # fewer pictures than this is no montage: the opening stays as it was
+TRY_ON_PICTURE_MS = 3000  # each picture of it: one held shot for the whole opening. 1 s pictures (three in 2.2 s, each
+# a different spot and size) flickered and lost viewers (2026-12-03 review); the editors hold one full-length shot
+TRY_ON_MIN = 1  # one moment of it worn is enough
+TRY_ON_CARRY_LEAST_MS = 400  # the try-on carried on into the line after a short hook: ends on a phrase this far in
 TRY_ON_LEAST_MS = 800  # what is left of TRY_ON_MS after the hook line: on into the next line only from this much
 BUSY_HANDS = ("低头", "织物", "衣物", "拿起", "举起", "手里")  # handling something else: other moments first
 
@@ -692,7 +778,10 @@ def try_on_opening(ctx: RunContext, req, shot, live: Speech, tags: list, taken: 
     span = shot.duration_ms if shot.duration_ms < want_ms + BEAT_MS[0] else want_ms
     cued = live is not None and shot.cue_at and len(shot.cue_at) == len(shot.caption_cues)
     if cued and span < shot.duration_ms:  # her own picture comes back where a phrase starts, not inside one
-        starts = [a for a in shot.cue_at if 1600 <= a <= min(want_ms + BEAT_MS[0], shot.duration_ms - BEAT_MS[0])]
+        least = 1600 if want_ms >= 1600 else TRY_ON_CARRY_LEAST_MS  # the rest after a short hook line: from a phrase
+        starts = [a for a in shot.cue_at if least <= a <= min(want_ms + BEAT_MS[0], shot.duration_ms - BEAT_MS[0])]
+        if not starts and want_ms < 1600:  # no phrase to come back on: her own picture from the line's start
+            return None  # (一帘竹吟, 2026-12-08: back to her mid-phrase, 2.5 s in, after a 2 s hook)
         span = min(starts, key=lambda a: abs(a - want_ms)) if starts else span
     n = max(TRY_ON_MIN, round(span / TRY_ON_PICTURE_MS))
     ms = span // n
@@ -703,6 +792,8 @@ def try_on_opening(ctx: RunContext, req, shot, live: Speech, tags: list, taken: 
         found = _find(ctx, req.product.name, [color] if color else req.product.colors, kind, ms, color)
         while len(pics) < n and (got := _unused(found, ms, used)):
             pics.append((ClipRef(asset_id=got[0], in_ms=got[1], out_ms=got[1] + ms), kind))
+    if len(pics) < n and live is not None:
+        pics += full_length_moments(ctx, live, tags, taken, color, ms, n - len(pics))
     if len(pics) < n and live is not None:
         face, clear, absent = (getattr(ctx.frames, k, None) for k in ("face", "clear", "absent"))
         stops = getattr(ctx.asr, "stops", None)
@@ -767,6 +858,51 @@ def try_on_opening(ctx: RunContext, req, shot, live: Speech, tags: list, taken: 
     shown = shot.duration_ms if not rest else shown
     return (shot.model_copy(update={"clip": clips[0], "cutaways": clips[1:], "try_on_ms": shown,
                                     **({"speech": live} if live else {})}), [k for _, k in pics + rest], shown)
+
+
+FULL_LOOK_MS = 360_000  # full-length moments are looked for this far either side of the hook line (the same outfit)
+FULL_TAG_MS = 30_000  # a frame tag this near says what colour she has on there
+
+
+def full_length_moments(ctx: RunContext, live: Speech, tags: list, taken: list, color: str | None, ms: int,
+                        want: int) -> list[tuple[ClipRef, str]]:
+    """Up to `want` pictures of her standing back in the outfit, seen head to foot (frames.full_length), nearest to
+    the hook line first: the closest the replay comes to the editors' try-on shots, as no footage of the product
+    worn exists (2026-12-03: none of 586 product clips shows it on anyone). Each in the picture, clear, wearing
+    the colour named or worn (by the nearest frame tag, when one is near), APART_MS from the others. Not checked
+    for silence: from that far her lips can't be read."""
+    from ..workers.pilot import _same_color
+
+    full, clear, absent = (getattr(ctx.frames, k, None) for k in ("full_length", "clear", "absent"))
+    if full is None:
+        return []
+    try:
+        runs = full(live.asset_id, max(0, live.in_ms - FULL_LOOK_MS), live.in_ms + FULL_LOOK_MS)
+    except Exception:  # noqa: BLE001
+        return []
+    room = int(ms * SPEED_ROOM)
+
+    def wearing(at: int) -> bool:
+        near = [t for t in tags if t.asset_id == live.asset_id and t.color and abs(t.at_ms - at) <= FULL_TAG_MS]
+        return not (color and near) or _same_color(min(near, key=lambda t: abs(t.at_ms - at)).color, color)
+
+    out = []
+    for a, b in sorted(runs, key=lambda r: abs((r[0] + r[1]) // 2 - live.in_ms)):
+        if len(out) >= want:
+            break
+        if b - a < room:
+            continue
+        x = a + (b - a - room) // 2
+        if any(x - APART_MS < y and p < x + room + APART_MS for p, y in taken) or not wearing(x + room // 2):
+            continue
+        try:
+            if (absent and absent(live.asset_id, x, x + room, STEPS_OUT_MS)) or (clear and not clear(live.asset_id, x)):
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        taken.append((x, x + room))
+        out.append((ClipRef(asset_id=live.asset_id, in_ms=x, out_ms=x + ms, room_ms=room - ms), "replay_full"))
+    return out
 
 
 def _steps_out(ctx: RunContext, live: Speech, a: int, b: int) -> bool:
@@ -934,9 +1070,9 @@ ROOM_MS = 1500  # over the shortest allowed length: tightening the pauses and cl
 _uncut_lock = threading.Lock()
 
 
-def enough_ms(ctx: RunContext, req) -> float:
+def enough_ms(ctx: RunContext, req, tempo: float | None = None) -> float:
     """How much speech, at her own pace, a video needs so that it is long enough once played faster."""
-    return req.options.target_ms[0] * ctx.rules.bar.min_length_share * ctx.limits.tempo + ROOM_MS
+    return req.options.target_ms[0] * ctx.rules.bar.min_length_share * (tempo or ctx.limits.tempo) + ROOM_MS
 
 
 def most_ms(ctx: RunContext, req) -> float:
@@ -1013,6 +1149,7 @@ def match_assets(state: RunState, runtime: Runtime[RunContext]) -> dict:
         plan = plan.model_copy(update={"shots": [s.model_copy(update={
             "heard": heard[s.seq]["status"], "heard_note": heard[s.seq]["note"], "char_at": heard[s.seq].get("chars") or [],
             "duration_ms": windows[s.seq][1] - windows[s.seq][0]}) if s.seq in heard else s for s in plan.shots]})
+        plan = plan.model_copy(update={"shots": [unsaid_out(s) for s in plan.shots]})
         if halves := (load(ctx, state, "proofread", Proofread).halves if state.get("proofread") else {}):
             plan = plan.model_copy(update={"shots": [s.model_copy(update={"heard": "bad", "heard_note": "；".join(
                 x for x in (s.heard_note, halves[s.line]) if x)}) if s.line in halves else s for s in plan.shots]})
@@ -1105,7 +1242,7 @@ def match_assets(state: RunState, runtime: Runtime[RunContext]) -> dict:
         named = named_color(shot.line or shot.caption or "", req.product.colors)
         on = worn_color(shown, req.product.colors)  # never another colour than the one she has on (2026-12-01)
         colors = [named] if named else [on] if on else req.product.colors
-        found = closeup or _find(ctx, req.product.name, colors, shot.shot_type, shot.duration_ms, named)
+        found = closeup or _find(ctx, req.product.name, colors, shot.shot_type, shot.duration_ms, named, shot.line)
         worn = needs_worn(shot)
         if not found and worn:  # footage of someone wearing it, before footage of it lying flat
             found = [f for t in WORN_TYPES for f in _find(ctx, req.product.name, colors, t, shot.duration_ms, named)]
@@ -1194,8 +1331,62 @@ def match_assets(state: RunState, runtime: Runtime[RunContext]) -> dict:
         screen.append((clip.asset_id, clip.in_ms, clip.out_ms))
         shot = shots[pos]
         shots[pos] = shot.model_copy(update={"clip": clip, "alternates": alternates, "speech": live or shot.speech})
+    if state["mode"] == "slice" and ctx.limits.try_on_opening and shots:
+        closed = closing_look(ctx, req, shots[-1], tags, taken)
+        if closed is not None:
+            shots[-1] = closed
+            flags.append(f"closing_look:shot{closed.seq}")
     new = plan.model_copy(update={"shots": shots, "gaps": gaps})
     return {"plan": ctx.store.put("plan", new), "trace": entries, "flags": flags}
+
+
+CLOSE_MS = 2500  # the video ends on her full length in the piece, this long, steady
+CLOSE_LEAST_MS = 1400  # or this long, from a 2 s moment of it (SPEED_ROOM)
+
+
+def closing_look(ctx: RunContext, req, shot, tags: list, taken: list):
+    """The closing shot with its last CLOSE_MS (or its whole last picture, when that is shorter) as her standing back
+    in the outfit, head to foot, while her last words run on; None when its last picture isn't her talking or the
+    replay has no such moment. The editors end 13 of 15 videos on her full length in the piece, steady (docs/EDIT_STUDY.md);
+    ours ended on whatever she did at the last word: 寒屿清川 leaning into the lens, half her face cut off (2026-12-04)."""
+    live = shot.speech
+    if live is None or live.kind != "live" or shot.clip is None:
+        return None
+    pics = [shot.clip, *shot.cutaways]
+    last = pics[-1]
+    if last.asset_id != live.asset_id or not live.in_ms - 50 <= last.in_ms <= live.out_ms:
+        return None  # footage of the product already closes it
+    length = last.out_ms - last.in_ms
+    if length < CLOSE_LEAST_MS or (len(pics) == 1 and shot.try_on_ms):
+        return None
+    full = getattr(ctx.frames, "full_length", None)
+    try:
+        if full and any(a <= last.out_ms - min(length, CLOSE_MS) and last.out_ms <= b
+                        for a, b in full(live.asset_id, last.out_ms - min(length, CLOSE_MS), last.out_ms)):
+            return None  # she stands back there already
+    except Exception:  # noqa: BLE001
+        pass
+    # where the picture may change: where a phrase starts (the bar refuses a change inside one; 红蔷迷梦, 2026-12-04),
+    # or the last picture's own start; the end shot CLOSE_MS long if it can be, else CLOSE_LEAST_MS
+    begins = shot.duration_ms - length
+    cues = [c for c in (shot.cue_at if len(shot.cue_at) == len(shot.caption_cues) else [])
+            if begins + BEAT_MS[0] <= c <= shot.duration_ms - CLOSE_LEAST_MS]
+    splits = sorted({*cues, begins}, key=lambda c: (abs(shot.duration_ms - c - CLOSE_MS), c))
+    seen = [t for t in tags if live.in_ms <= t.at_ms <= live.out_ms]
+    color = worn_color(seen, req.product.colors)
+    for at in splits:
+        ms = shot.duration_ms - at
+        found = full_length_moments(ctx, live, tags, taken, color, ms, 1)
+        if found:
+            break
+    else:
+        return None
+    end = found[0][0]
+    if ms < length:
+        pics = [*pics[:-1], last.model_copy(update={"out_ms": last.out_ms - ms}), end]
+    else:
+        pics = [*pics[:-1], end]
+    return shot.model_copy(update={"clip": pics[0], "cutaways": pics[1:]})
 
 
 def auto_review(state: RunState, runtime: Runtime[RunContext]) -> dict:
@@ -1372,13 +1563,20 @@ def apply_edits(plan: Plan, decision: Decision) -> Plan:
     order = [s.seq for s in plan.shots]
     for e in decision.edits:
         shot = shots.get(e.seq) if e.seq is not None else None
+        if shot is None and e.kind in ("caption", "asset", "cut", "delete"):  # a shot this version no longer has
+            continue  # (F-03: _human.ask checks against the plan it showed; an answer to an older one is dropped)
         if e.kind == "caption":
             shots[e.seq] = shot.model_copy(update={"caption": e.value, "cues_by": ""})
         elif e.kind == "asset":
+            if isinstance(e.value, int) and not 0 <= e.value < len(shot.alternates):
+                continue
             clip = shot.alternates[e.value] if isinstance(e.value, int) else ClipRef.model_validate(e.value)
             shots[e.seq] = shot.model_copy(update={"clip": clip, "cutaways": [], "try_on_ms": 0})  # the reviewer's picture, whole
         elif e.kind == "cut" and shot.clip:
-            clip = shot.clip.model_copy(update={"in_ms": e.value["in_ms"], "out_ms": e.value["out_ms"]})
+            in_ms, out_ms = int(e.value["in_ms"]), int(e.value["out_ms"])
+            if in_ms < 0 or out_ms <= in_ms:  # empty or reversed: model_copy skips the contract's checks
+                continue
+            clip = shot.clip.model_copy(update={"in_ms": in_ms, "out_ms": out_ms})
             speech = shot.speech
             if speech and speech.kind == "live" and speech.asset_id == clip.asset_id:
                 speech = speech.model_copy(update={"in_ms": clip.in_ms, "out_ms": clip.out_ms})
@@ -1389,8 +1587,10 @@ def apply_edits(plan: Plan, decision: Decision) -> Plan:
             shots[e.seq] = shot.model_copy(update={"clip": clip, "speech": speech, "cutaways": [], "heard": "",
                                                    "duration_ms": clip.out_ms - clip.in_ms})
         elif e.kind == "delete":
-            order.remove(e.seq)
+            if e.seq in order:
+                order.remove(e.seq)
         elif e.kind == "order":
-            order = list(e.value)
+            if sorted(e.value) == sorted(order):  # every shot left, each once, or the edit is ignored
+                order = list(e.value)
         # music / cover are render settings: they live on the Timeline, not on a shot
     return plan.model_copy(update={"version": plan.version + 1, "shots": [shots[s] for s in order]})

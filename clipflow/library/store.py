@@ -12,6 +12,11 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from psycopg.types.json import Jsonb
 
 MIGRATIONS = sorted(Path(__file__).with_name("migrations").glob("[0-9][0-9][0-9]_*.sql"))
+# A selling stretch whose pictures mostly show another item: quality 'bad' on a sell_block (ingest.shows_other_item).
+# Found by what she says, a stretch about a look-alike (a grey V-neck pullover for a grey V-neck cardigan) was filed under
+# the wrong product, and its words went into that product's videos (亦安时予, 2026-12-04). Its rows stay, so a person
+# can confirm it after all (a confirmed stretch is always used); its sentences are no knowledge of this product.
+NOT_OTHER_ITEM = "NOT (s.kind = 'sell_block' AND coalesce(s.quality, '') = 'bad' AND NOT coalesce(s.confirmed, false))"
 
 
 class SentenceRow(BaseModel):
@@ -139,6 +144,16 @@ class LibraryStore:
             conn.execute("UPDATE segments SET sentences_skipped = %s WHERE id = %s", (skipped, segment_id))
             self._insert_sentences(conn, segment_id, seg["asset_id"], seg["product"], sentences, task_id)
 
+    def set_description(self, segment_id: str, parts: list[str], note: str) -> None:
+        """A product clip's parts in view (`evidence`) and a short note (`text`), from 素材细节标注 (agents/parts.py)."""
+        with self.pool.connection() as conn:
+            conn.execute("UPDATE segments SET evidence = %s, text = %s WHERE id = %s", (Jsonb(parts), note, segment_id))
+
+    def set_quality(self, segment_id: str, quality: str | None) -> None:
+        """One segment's quality; on a sell_block, 'bad' = its pictures mostly show another item (NOT_OTHER_ITEM)."""
+        with self.pool.connection() as conn:
+            conn.execute("UPDATE segments SET quality = %s WHERE id = %s", (quality, segment_id))
+
     def filed_files(self) -> list[dict]:
         """Every filed, pending or missing file: {id, path, status, bytes, mtime}. For the watcher: is a file
         already filed as it is now, and do filed files still exist?"""
@@ -243,7 +258,7 @@ class LibraryStore:
                           s.confirmed, x.voice, x.voice_issues, x.picture_issues, x.usage, x.speech_rate,
                           x.loudness_db, x.away_ms, x.pause_before_ms, x.pause_after_ms
                    FROM sentences x JOIN segments s ON s.id = x.segment_id JOIN assets a ON a.id = x.asset_id
-                   WHERE x.product = %(p)s AND a.status = 'processed'
+                   WHERE x.product = %(p)s AND a.status = 'processed' AND """ + NOT_OTHER_ITEM + """
                      AND (%(t)s::text IS NULL OR x.topic = %(t)s)
                      AND (%(path)s::text IS NULL OR a.path = %(path)s)
                      AND (NOT %(c)s OR x.complete) AND (NOT %(cf)s OR s.confirmed)
@@ -252,14 +267,24 @@ class LibraryStore:
                 {"p": product, "t": topic, "path": asset_path, "c": complete_only, "cf": confirmed_only,
                  "n": limit}).fetchall()
 
+    def filed_at(self, asset_path: str) -> list[dict]:
+        """Every product's sentences in one replay (product, start_ms, end_ms, picture): which stretches were filed
+        under more than one product, and how well each product is seen there (clipflow/library/owner.py)."""
+        with self.pool.connection() as conn:
+            return conn.execute(
+                """SELECT x.product, x.start_ms, x.end_ms, x.picture
+                   FROM sentences x JOIN segments s ON s.id = x.segment_id JOIN assets a ON a.id = x.asset_id
+                   WHERE a.path = %s AND a.status = 'processed' AND """ + NOT_OTHER_ITEM + """ ORDER BY x.start_ms""",
+                (asset_path,)).fetchall()
+
     def richest_replays(self, product: str) -> list[str]:
         """Replay paths by how much usable knowledge they hold for `product`: sentences that stand on
         their own, weighted by picture (good 3, ok 2, voice only 1)."""
         with self.pool.connection() as conn:
             rows = conn.execute(
                 """SELECT a.path, sum(CASE x.picture WHEN 'good' THEN 3 WHEN 'ok' THEN 2 ELSE 1 END) AS score
-                   FROM sentences x JOIN assets a ON a.id = x.asset_id
-                   WHERE x.product = %s AND x.complete AND a.status = 'processed'
+                   FROM sentences x JOIN segments s ON s.id = x.segment_id JOIN assets a ON a.id = x.asset_id
+                   WHERE x.product = %s AND x.complete AND a.status = 'processed' AND """ + NOT_OTHER_ITEM + """
                    GROUP BY a.path ORDER BY score DESC, a.path""", (product,)).fetchall()
         return [r["path"] for r in rows]
 

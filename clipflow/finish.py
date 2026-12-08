@@ -14,14 +14,15 @@ from .agents.captions import splits_phrase
 from .contracts import AudioItem, Overlay, Product, Timeline, VideoItem
 
 KEEP_PAUSE_MS = 180  # what is left of a pause between two phrases
-TIGHTEN_FROM_MS = 700  # pauses at least this long are tightened
-ON_LIPS_FROM_MS = 700  # while her lips are in view, only these: a cut there shows
+TIGHTEN_FROM_MS = 420  # pauses at least this long are tightened (the editors' videos: hardly any over 400 ms)
+ON_LIPS_FROM_MS = 550  # while her lips are in view, only these: a cut there shows
 LONG_PAUSE_MS = 900
+HELD_PAUSE_MS = 900  # a pause this long inside a phrase is tightened too, to KEEP_HELD_MS (a held breath, not a word)
+KEEP_HELD_MS = 300
 WORTH_A_CUT_MS = 900
 EDGE_MS = 250  # a bit of her picture this short at a cut is absorbed by its neighbour
 TAIL_MS = 350  # after the last word
 MIN_CUE_MS = 420
-PUNCHES = 3
 AT_PHRASE_MS = 250  # how far from a pause a caption may start and still be what the pause is for
 
 
@@ -30,8 +31,12 @@ def _len(v) -> int:
 
 
 def _synced(v: VideoItem, a: AudioItem) -> bool:
-    """The picture is the moment the words were said."""
-    return (a.kind == "live" and v.asset_id == a.asset_id and abs((v.in_ms - v.at_ms) - (a.in_ms - a.at_ms)) <= 20
+    """The picture is the moment the words were said. Compared in the replay's time: once the video is played faster
+    (`faster`), a picture that starts before her words (breathe) is off by a share of that lead in the video's time
+    (40 ms at 1.25x), and her held picture failed the bar as too long (亦安时予, 2026-12-03)."""
+    s = v.speed or 1.0
+    return (a.kind == "live" and v.asset_id == a.asset_id
+            and abs((v.in_ms - v.at_ms * s) - (a.in_ms - a.at_ms * s)) <= 20
             and v.at_ms < a.at_ms + _len(a) and a.at_ms < v.at_ms + _len(v))
 
 
@@ -77,18 +82,23 @@ def cuts_for(tl: Timeline, pauses, chars: dict | None = None) -> list[tuple[int,
             x, y = at + s - start, at + e - start
             # only between phrases: a pause inside one is how she says it (2026-11-30 review)
             line = next((v for (k, a, b), v in (chars or {}).items() if k == asset and a - 50 <= s and e <= b + 50), None)
-            if chars is not None and (line is None or not between_phrases((s, e), line)):
-                continue
-            if not any(x - AT_PHRASE_MS <= c.start_ms <= y + AT_PHRASE_MS for c in tl.captions):
+            phrase = ((chars is None or (line is not None and between_phrases((s, e), line)))
+                      and any(x - AT_PHRASE_MS <= c.start_ms <= y + AT_PHRASE_MS for c in tl.captions))
+            # inside a phrase only a held breath: 「脖子露一指⟨0.8 s⟩超美丽」 (一帘竹吟, 2026-12-04); no word lasts that long
+            held = not phrase and e - s >= HELD_PAUSE_MS
+            if not phrase and not held:
                 continue
             on_lips = any(v.at_ms + EDGE_MS < x and y < v.at_ms + _len(v) - EDGE_MS
                           and any(_synced(v, a) for a in tl.audio) for v in tl.video)
+            if held and on_lips:  # a jump in her picture inside a phrase (一帘竹吟 failed the bar so, 2026-12-04)
+                continue
             if on_lips and e - s < LONG_PAUSE_MS and any(
                     v.at_ms <= x and y <= v.at_ms + _len(v) and min(x - v.at_ms, v.at_ms + _len(v) - y) < WORTH_A_CUT_MS
                     for v in tl.video):  # it would leave a flash of her on one side
                 continue
+            keep = KEEP_HELD_MS if held else KEEP_PAUSE_MS
             if e - s >= (ON_LIPS_FROM_MS if on_lips else TIGHTEN_FROM_MS):
-                cuts.append((x + KEEP_PAUSE_MS // 2, y - KEEP_PAUSE_MS + KEEP_PAUSE_MS // 2))
+                cuts.append((x + keep // 2, y - keep + keep // 2))
     return sorted(cuts)
 
 
@@ -139,6 +149,108 @@ def tighten(tl: Timeline, cuts: list[tuple[int, int]]) -> Timeline:
     captions = [c.model_copy(update={"start_ms": f(c.start_ms), "end_ms": f(c.end_ms)}) for c in tl.captions
                 if f(c.end_ms) > f(c.start_ms)]
     return tl.model_copy(update={"video": video, "audio": audio, "captions": captions})
+
+
+JOIN_PAUSE_MS = 200  # added where one line meets a line from elsewhere in the replay (160 ms once played at 1.25x)
+# Measured 2026-12-03 (人间晚秋): from the end of one line to the start of the next only 60-80 ms was quiet, a pause
+# inside a phrase, so a new sentence followed straight on and the join sounded rushed; the editors' pauses at a
+# sentence end are 200-400 ms. The replay seldom has that much clean quiet to borrow (she runs on, or says 「对」), so
+# the pause is added: the renderer fills it with the room's own sound (workers/finish_render.room_fill).
+
+
+def line_joins(tl: Timeline) -> list[int]:
+    """Where a live line starts that doesn't continue the sound before it (another place in the replay)."""
+    out, prev = [], None
+    for a in sorted(tl.audio, key=lambda a: a.at_ms):
+        if a.kind != "live":
+            prev = None
+            continue
+        if prev is not None and a.fade_in and not (a.asset_id == prev.asset_id and abs(prev.out_ms - a.in_ms) <= 2):
+            out.append(a.at_ms)
+        prev = a
+    return out
+
+
+HOLD_MS = 10_000  # a held picture of her changes size at the next phrase after this long (a 20 s line: two)
+
+
+def steady(tl: Timeline, hold_ms: int = HOLD_MS) -> Timeline:
+    """Her picture held while she makes one point: neighbouring pictures of her that run straight on in the replay
+    (same moment, nothing between them, no new line) are one picture, with one slow move. They were cut at every
+    phrase, each with its own size, and the video jumped every 1-2 s while she talked on (2026-12-03 review; the
+    editors hold her for 4-7 s, 野序逐光 for 19 s, and cut away only to the product or to another point)."""
+    joins = set(line_joins(tl))
+    out: list[VideoItem] = []
+    for v in tl.video:
+        p = out[-1] if out else None
+        if (p is not None and p.asset_id == v.asset_id and not p.montage and not v.montage and not p.frame
+                and not v.frame and abs(p.at_ms + _len(p) - v.at_ms) <= 20 and abs(p.out_ms - v.in_ms) <= 40
+                and v.at_ms not in joins and _len(p) < hold_ms and any(_synced(p, a) for a in tl.audio)
+                and any(_synced(v, a) for a in tl.audio)):
+            out[-1] = p.model_copy(update={"out_ms": p.out_ms + (v.at_ms + _len(v) - (p.at_ms + _len(p)))})
+        else:
+            out.append(v)
+    return tl.model_copy(update={"video": out})
+
+
+JOIN_TARGET_MS = 300  # the whole pause at a join, the silence the cuts left included (240 ms at 1.25x)
+JOIN_LEAST_MS = 100  # added at every join all the same: two lines 116 ms apart ran together, and the listening check
+# lost the end of the first (「…羽绒服啊」 + 「基础又好穿」, 红蔷迷梦 2026-12-04)
+# Measured 2026-12-04: the cuts already leave 150-360 ms of quiet at a join, and 200 ms more made 416-448 ms pauses
+# (一帘竹吟) where the editors' longest are 250-290 ms; so only what is missing is added.
+
+
+def join_quiet(tl: Timeline, pauses) -> dict[int, int]:
+    """{join: ms of quiet already there}: after the last word of the line before and before the first of the next.
+    `pauses(asset, in, out)` → [(start, end)] in the source, as cuts_for; it reads a little past both edges."""
+    out = {}
+    live = sorted((a for a in tl.audio if a.kind == "live"), key=lambda a: a.at_ms)
+    for j in line_joins(tl):
+        nxt = next((a for a in live if a.at_ms == j), None)
+        prev = next((a for a in reversed(live) if a.at_ms < j), None)
+        if nxt is None or prev is None:
+            continue
+        def around(a):
+            try:
+                return pauses(a.asset_id, a.in_ms, a.out_ms, edges=True)
+            except TypeError:  # one that reads past the edges by itself
+                return pauses(a.asset_id, a.in_ms, a.out_ms)
+
+        try:
+            tail = max((prev.out_ms - max(s, prev.in_ms) for s, e in around(prev) if s < prev.out_ms <= e + 40), default=0)
+            head = max((min(e, nxt.out_ms) - nxt.in_ms for s, e in around(nxt) if s - 40 <= nxt.in_ms < e), default=0)
+        except Exception:  # noqa: BLE001  not measured: the whole pause is added
+            continue
+        out[j] = max(0, tail) + max(0, head)
+    return out
+
+
+def breathe(tl: Timeline, pause_ms: int = JOIN_PAUSE_MS, quiet: dict[int, int] | None = None) -> Timeline:
+    """A sentence's pause at every line join: what comes after moves on by `pause_ms`, or by what is missing of
+    JOIN_TARGET_MS when `quiet` ({join: ms of quiet already there}, join_quiet) says. The picture that starts at the
+    join starts that much sooner, and her own picture for the new line from that much earlier in the replay (her lips
+    stay on her words); a picture running across the join plays on longer; captions wait for their words."""
+    quiet = quiet or {}
+    add = {j: pause_ms if j not in quiet else max(min(pause_ms, JOIN_LEAST_MS), min(pause_ms, JOIN_TARGET_MS - quiet[j]))
+           for j in line_joins(tl)}
+    joins = [j for j, n in add.items() if n > 0]
+    if not joins or pause_ms <= 0:
+        return tl
+
+    def shift(t: int) -> int:
+        return t + sum(add[j] for j in joins if t >= j)
+
+    video = []
+    for v in tl.video:
+        s, e = v.at_ms, v.at_ms + _len(v)
+        start, end = shift(s) - (add[s] if s in joins else 0), shift(e - 1) + 1
+        back = add[s] if s in joins and any(_synced(v, a) for a in tl.audio) else 0
+        src = max(0, v.in_ms - back)
+        video.append(v.model_copy(update={"at_ms": start, "in_ms": src, "out_ms": src + end - start}))
+    return tl.model_copy(update={
+        "video": video, "audio": [a.model_copy(update={"at_ms": shift(a.at_ms)}) for a in tl.audio],
+        "captions": [c.model_copy(update={"start_ms": shift(c.start_ms), "end_ms": shift(c.end_ms - 1) + 1})
+                     for c in tl.captions]})  # one ending at the join goes with its words, not over the pause
 
 
 # ---- captions -------------------------------------------------------------------------------------
@@ -206,13 +318,12 @@ def cues_from_words(words: list[tuple[str, int, int]], max_chars: int) -> list[s
 # ---- pictures -------------------------------------------------------------------------------------
 
 def finish_pictures(tl: Timeline, face=None) -> Timeline:
-    """Every picture gets a slow push or pull and, for the replay, how it is made smooth. `face(asset, ms)`
+    """The first and the last picture get a slow push or pull (every other one holds still: straight cuts, as the
+    editors cut), and, for the replay, how it is made smooth. `face(asset, ms)`
     → (x, y, w, h) as shares of the frame, or None: she is framed on it, and never loses the top of her
     head. Where two pictures of her meet, their sizes differ clearly: a cut, not a jump."""
     out: list[VideoItem] = []
     prev_z: float | None = None  # how close the picture before was, when it was her
-    shots: list[int] = []
-    punches = 0
     live_assets = {a.asset_id for a in tl.audio if a.kind == "live"}
     if face and len(tl.video) > 1:  # half a second each: all at once, then read below
         from concurrent.futures import ThreadPoolExecutor
@@ -240,11 +351,9 @@ def finish_pictures(tl: Timeline, face=None) -> Timeline:
         else:
             z0, z1 = (1.0, 1.04) if n % 2 == 0 else (1.04, 1.0)
             focus, prev_z = (0.5, 0.5), None
-        new_section = v.shot_seq not in shots
-        if new_section:
-            shots.append(v.shot_seq)
-        punch = new_section and len(shots) > 1 and len(shots) % 2 == 0 and punches < PUNCHES
-        punches += punch
+        if 0 < n < len(tl.video) - 1:  # straight cuts: keyframes only at the opening and the ending, as the editors
+            z1 = z0  # do (2026-12-03, asked: 「开头结尾加点关键帧，其它的转场不做硬性标准…直接拼接」); a picture in between holds
+        punch = False
         smooth = "none" if not replay else "speed" if v.room_ms and not synced else "interpolate"
         out.append(v.model_copy(update={"zoom": (round(z0, 3), round(z1, 3)), "focus": focus, "punch": punch,
                                         "smooth": smooth, "live": replay}))
@@ -389,6 +498,15 @@ def percent_labels(text: str, product: Product) -> list[tuple[str, str, str]]:
     return out
 
 
+CAPTION_MARKS = re.compile(r"[，,。、；;：:！!？?~～…]+")
+
+
+def on_screen(text: str) -> str:
+    """A caption as the editors set it: no punctuation (a comma inside becomes a space, the ends are trimmed).
+    「这打底好美好美,好好看呐」 went out with its comma (一帘竹吟, 2026-12-07)."""
+    return re.sub(r"\s+", " ", CAPTION_MARKS.sub(" ", text)).strip()
+
+
 def with_percent(text: str, product: Product) -> str:
     """「它是89的绵羊毛」 → 「它是89%的绵羊毛」: only where the sheet states that number of that fibre."""
     for m in reversed(list(PERCENT.finditer(text))):
@@ -444,10 +562,11 @@ def overlays(tl: Timeline, product: Product, opening_ms: int, title: str = "", a
 # ---- all of it ------------------------------------------------------------------------------------
 
 def finish(tl: Timeline, product: Product, pauses=None, face=None, title: str = "", chars: dict | None = None,
-           accent: str = "", look: str = "", details=None) -> Timeline:
+           accent: str = "", look: str = "", details=None, hosts: dict | None = None, mascot: bool = False) -> Timeline:
     if pauses:
         tl = tighten(tl, cuts_for(tl, pauses, chars))
-    tl = tl.model_copy(update={"captions": [c.model_copy(update={"text": with_percent(c.text, product)})
+    tl = steady(breathe(tl, quiet=join_quiet(tl, pauses) if pauses else None))
+    tl = tl.model_copy(update={"captions": [c.model_copy(update={"text": on_screen(with_percent(c.text, product))})
                                             for c in tl.captions]})
     tl = finish_pictures(tl, face)
     if details:
@@ -463,7 +582,29 @@ def finish(tl: Timeline, product: Product, pauses=None, face=None, title: str = 
     tl = tl.model_copy(update={"video": [*tl.video[:-1], last.model_copy(update={"out_ms": last.out_ms + TAIL_MS})],
                                "fade_out_ms": min(tl.fade_out_ms, TAIL_MS - 50), "finished": True})
     box = face(tl.video[0].asset_id, tl.video[0].in_ms + 700) if title and face and tl.video[0].live else None
-    return tl.model_copy(update={"overlays": overlays(tl, product, min(opening, 2600), title, accent, look, box)})
+    out = overlays(tl, product, min(opening, 2600), title, accent, look, box)
+    end = tl.duration_ms
+    tag = host_tag(product, hosts or {}) if any(a.kind == "live" for a in tl.audio) else ""  # only where she is seen
+    if tag:  # after the title, which may stand at the top
+        start = max((o.end_ms for o in out if o.kind == "title"), default=0)
+        out.append(Overlay(kind="host", text=tag, start_ms=start, end_ms=end, x=1030, y=150, size=56))
+    if mascot:
+        out.append(Overlay(kind="progress", text="", start_ms=0, end_ms=end, x=70, y=1868, size=44))
+    return tl.model_copy(update={"overlays": out})
+
+
+BOTTOMS = ("裤", "裙")
+
+
+def host_tag(product: Product, hosts: dict) -> str:
+    """「大骨架科科」 over 「168/110」: her figure as she calls it for this kind of piece, her name, height (cm) / weight
+    (斤), the shop's editors' tag in the top corner, so a viewer can judge the fit on her. Empty when she isn't listed."""
+    h = hosts.get(product.anchor or "") or {}
+    if not h.get("height") or not h.get("weight"):
+        return ""
+    bottom = any(w in f"{product.category}{product.name}" for w in BOTTOMS)
+    figure = str(h.get("bottom" if bottom else "top") or "")
+    return f"{figure}{product.anchor}\n{h['height']}/{h['weight']}"
 
 
 # ---- the bar ----------------------------------------------------------------------------------------
@@ -481,13 +622,16 @@ def bar_problems(tl: Timeline, bar) -> list[tuple[str, int | None, str]]:
     out = []
     lengths = [(_len(v), v.at_ms) for v in tl.video]
     lengths[-1] = (lengths[-1][0] - TAIL_MS, lengths[-1][1])
-    avg = sum(n for n, _ in lengths) / len(lengths)
+    # her picture while she talks on is held, as the editors do (steady); the pace is that of everything else
+    talking = {k for k, v in enumerate(tl.video) if v.live and any(_synced(v, a) for a in tl.audio)}
+    paced = [x for k, x in enumerate(lengths) if k not in talking]
+    avg = sum(n for n, _ in paced) / len(paced) if paced else 0
     if avg > bar.max_average_picture_ms:
         out.append(("pace", None, f"平均每个画面 {avg / 1000:.1f} 秒，标准是 {bar.max_average_picture_ms / 1000:.1f} 秒以内"))
-    for n, at in lengths:
-        if n > bar.max_picture_ms:
+    for k, (n, at) in enumerate(lengths):
+        if n > (bar.max_talking_ms if k in talking else bar.max_picture_ms):
             out.append(("long_picture", at, f"{at / 1000:.1f} 秒处的画面停了 {n / 1000:.1f} 秒，"
-                                            f"标准是 {bar.max_picture_ms / 1000:.1f} 秒以内"))
+                                            f"标准是 {(bar.max_talking_ms if k in talking else bar.max_picture_ms) / 1000:.1f} 秒以内"))
     for i, v in enumerate(tl.video):
         for w in tl.video[:i]:
             if v.asset_id == w.asset_id and min(v.out_ms, w.out_ms) - max(v.in_ms, w.in_ms) > 400:
@@ -506,7 +650,8 @@ def bar_problems(tl: Timeline, bar) -> list[tuple[str, int | None, str]]:
     for v in tl.video[1:]:
         if v.montage:  # the try-on opening cuts on its own beat, as the editors' do
             continue
-        if tl.captions and min(abs(v.at_ms - c.start_ms) for c in tl.captions) > CUT_OFF_MS:
+        showing = any(c.start_ms < v.at_ms < c.end_ms for c in tl.captions)  # none: in a pause (breathe), no phrase cut
+        if tl.captions and showing and min(abs(v.at_ms - c.start_ms) for c in tl.captions) > CUT_OFF_MS:
             out.append(("phrase_cut", v.at_ms, f"{v.at_ms / 1000:.1f} 秒处画面在半句话里切换"))
     for c in tl.captions:
         if len(said(c.text)) > bar.max_caption_chars:

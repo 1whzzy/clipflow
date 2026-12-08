@@ -5,10 +5,28 @@ from ..contracts import RunRequest
 from ..graph.context import RunContext
 from ..graph.state import RunState
 from ._util import request
-from .slice import least_used_first, thin_last
+from .slice import _filed_sentences, least_used_first, thin_last
 
 
 MAX_REPLAYS = 4
+MIN_SENTENCES = 60  # sentences about the product, in all its replays, a finished video needs
+# 2026-12-03, the 14 products: those with 76+ gave videos; 樱云叙 (39), 浅川无声 (17), 浅野来信 (10) gave 2-7 s ones with
+# nothing to say: she only names them in passing. They stop here, before any paid call, and say what is missing.
+
+
+def enough_talk(ctx: RunContext, product: str, replays: list) -> str | None:
+    """Why the replays can't make a video of this product (too little said about it), or None. Unknown (no knowledge
+    base): None, the run finds out itself."""
+    if getattr(ctx.library, "sentences", None) is None:
+        return None
+    try:  # its own: a stretch filed under a look-alike she is seen in doesn't count (clipflow/library/owner.py)
+        n = sum(len(_filed_sentences(ctx, product, r.asset_id)) for r in replays)
+    except Exception:  # noqa: BLE001
+        return None
+    if n == 0 or n >= MIN_SENTENCES:  # 0: the knowledge base hasn't read these replays yet (just ingested)
+        return None
+    return (f"直播回放里讲「{product}」的话太少（{n} 句，至少要 {MIN_SENTENCES} 句），剪不出完整的成片："
+            f"请补一场主播专门讲这件的回放，或改用素材模式")
 
 
 class IntakeError(ValueError):
@@ -31,6 +49,9 @@ def intake(state: RunState, runtime: Runtime[RunContext]) -> dict:
         linked = ctx.library.replays_for(req.product.name)
         if not linked:
             raise IntakeError(f"slice mode: no replay given and none linked to {req.product.name!r} by ingestion")
+        talk = enough_talk(ctx, req.product.name, linked)
+        if talk is not None:
+            raise IntakeError(talk)
         linked = linked[:MAX_REPLAYS]  # the richest; then which of them first
         if req.options.different:
             linked = least_used_first(ctx, req.product.name, linked)

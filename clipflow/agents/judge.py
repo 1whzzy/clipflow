@@ -135,7 +135,8 @@ class ReviewInput(BaseModel):
 class ReviewedLine(BaseModel):
     seq: int
     ok: bool
-    kind: Literal["none", "chat", "order", "unclear", "stutter", "half", "off_topic", "negative", "ending"] = "none"
+    kind: Literal["none", "chat", "order", "unclear", "stutter", "half", "off_topic", "negative", "ending",
+                  "jump", "hook"] = "none"  # jump: doesn't follow from the line before (v4); hook: a weak first line (v5)
     why: str = ""
 
 

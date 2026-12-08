@@ -16,8 +16,7 @@ Model answers are cached by input (the agents' store), so a retry repeats no mod
 from collections import Counter
 from collections.abc import Callable
 
-from .agents import AgentFailed, LocateAgent, SentenceAgent, VisionAgent
-from .agents.locate import LocateInput, to_blocks
+from .agents import AgentFailed, SentenceAgent, VisionAgent
 from .agents.sentences import Clause, SentenceInput
 from .agents.vision import VisionInput
 from .contracts import Line, Product, TimeRange
@@ -50,29 +49,17 @@ def sell_blocks(ctx: RunContext, asset: str, products: list[Product],
     transcript = ctx.asr.transcribe(asset)
     segments, missing = [], []
     said = "".join(ln.text for ln in transcript.lines)
+    step("按画面找商品")
+    worn = worn_blocks(ctx, asset, products, check)  # where she wears or shows it, whatever she says
+    check()
+    step("按话术分段")
+    spoken = locate_all(ctx, asset, [p for p in products if mentioned(p, said)], transcript)
     for product in products:
-        check()
-        if not mentioned(product, said):  # never says what kind of garment it is: not sold here
-            missing.append(product.name)
-            continue
-        step(f"定位商品：{product.name}")
-        inputs = [LocateInput(product=product, asset_id=asset, lines=chunk)
-                  for chunk in chunks(transcript.lines, ctx.limits.locate_lines_per_call,
-                                      ctx.limits.locate_overlap_lines)]
-        found = []
-        for inp, result in zip(inputs, LocateAgent().run_many(inputs, ctx.models, ctx.store,
-                                                               ctx.limits.model_concurrency), strict=True):
-            if isinstance(result, AgentFailed):  # a missed chunk would silently lose a block: fail, retry later
-                where = f"{product.name}，第 {inp.lines[0].i}–{inp.lines[-1].i} 行"
-                raise IngestFailed(f"商品定位失败（{where}）：{result}")
-            found += [b for b in to_blocks(inp, result.output).blocks if b.confidence != "low"]
-        blocks = merge_blocks(found)
+        blocks = merge_blocks(spoken.get(product.name, []) + worn.get(product.name, []))
         if not blocks:
             missing.append(product.name)
         for b in blocks:
-            said = "".join(ln.text for ln in transcript.lines if ln.end_ms > b.start_ms and ln.start_ms < b.end_ms)
-            segments.append(Segment(product=product.name, kind="sell_block", start_ms=b.start_ms, end_ms=b.end_ms,
-                                    confidence=b.confidence, evidence=b.evidence, text=said[:2000]))
+            segments.append(_sell_segment(product, b, transcript))
     if segments:
         # Word timestamps for the selling stretches now, while nobody waits: a clip run's refine_words
         # step then finds them cached instead of spending minutes on the GPU (the ASR keeps them by window).
@@ -80,6 +67,91 @@ def sell_blocks(ctx: RunContext, asset: str, products: list[Product],
         step("逐字时间戳")
         ctx.asr.clauses(asset, [TimeRange(start_ms=s.start_ms, end_ms=s.end_ms) for s in segments])
     return segments, missing
+
+
+def locate_all(ctx: RunContext, asset: str, products: list[Product], transcript) -> dict[str, list]:
+    """{product: [Block]} where she sells each of `products` by what she says: one 全场分段 call per chunk of the
+    transcript for all of them (agents/locate.LocateAllAgent), low-confidence stretches left out. A failed chunk fails
+    the ingestion (a missed chunk would silently lose stretches; the task is retried)."""
+    from .agents.locate import LocateAllAgent, LocateAllInput, all_to_blocks
+
+    if not products:
+        return {}
+    inputs = [LocateAllInput(products=products, asset_id=asset, lines=chunk)
+              for chunk in chunks(transcript.lines, ctx.limits.locate_lines_per_call, ctx.limits.locate_overlap_lines)]
+    found: dict[str, list] = {}
+    for inp, result in zip(inputs, LocateAllAgent().run_many(inputs, ctx.models, ctx.store, ctx.limits.model_concurrency),
+                           strict=True):
+        if isinstance(result, AgentFailed):
+            raise IngestFailed(f"商品分段失败（第 {inp.lines[0].i}–{inp.lines[-1].i} 行）：{result}")
+        for name, blocks in all_to_blocks(inp, result.output).items():
+            found.setdefault(name, []).extend(b for b in blocks if b.confidence != "low")
+    return found
+
+
+def _sell_segment(product: Product, b, transcript) -> Segment:
+    said = "".join(ln.text for ln in transcript.lines if ln.end_ms > b.start_ms and ln.start_ms < b.end_ms)
+    return Segment(product=product.name, kind="sell_block", start_ms=b.start_ms, end_ms=b.end_ms,
+                   confidence=b.confidence, evidence=b.evidence, text=said[:2000])
+
+
+SPANS_PER_CALL = 4  # outfit spans asked about in one 穿着识别 call, FRAMES_PER_SPAN frames each
+FRAMES_PER_SPAN = 2
+
+
+def worn_blocks(ctx: RunContext, asset: str, products: list[Product],
+                check: Callable[[], None] = lambda: None) -> dict[str, list]:
+    """{product: [Block]} where the replay's pictures show her wearing or holding it: the outfit spans
+    (clipflow/outfits.py), two frames of each, asked of the 穿着识别 Agent against a reference picture of every product.
+    The words alone missed products she wore without naming the words searched for (2026-12-04: 亦安时予 worn for most
+    of 15 min of 10.31（1）, nothing filed). A span counts when both its frames show the same product and one is sure.
+    Empty when the replay can't be split or no product has a picture."""
+    from .agents.worn import NONE, Candidate, WornAgent, WornInput
+    from .agents.vision import Frame
+    from .contracts import Block
+
+    spans_of = getattr(ctx.frames, "outfit_spans", None)
+    refs = {p.name: (ctx.library.reference_images(p.name) or [None])[0] for p in products}
+    candidates = [Candidate(name=p.name, category=p.category or "", colors=p.colors, reference_path=refs[p.name])
+                  for p in products if refs[p.name]]
+    if spans_of is None or not candidates:
+        return {}
+    try:
+        spans = spans_of(asset)
+    except Exception:  # noqa: BLE001  not split: the words alone, as before
+        return {}
+    asks, where = [], []
+    for k in range(0, len(spans), SPANS_PER_CALL):
+        frames, owners = [], []
+        for a, b in spans[k:k + SPANS_PER_CALL]:
+            for n in range(FRAMES_PER_SPAN):
+                t = (a + (b - a) * (n + 1) // (FRAMES_PER_SPAN + 1)) // 1000 * 1000  # on the sampler's 1 s grid
+                for f in ctx.frames.sample(asset, [TimeRange(start_ms=t, end_ms=t + 1000)], 1000)[:1]:  # the grid point after t
+                    frames.append(Frame(index=len(frames), asset_id=asset, at_ms=f.at_ms, path=f.path))
+                    owners.append((a, b))
+        if frames:
+            asks.append(WornInput(candidates=candidates, frames=frames))
+            where.append(owners)
+    check()
+    out: dict[str, list] = {}
+    for inp, owners, result in zip(asks, where, WornAgent().run_many(asks, ctx.models, ctx.store,
+                                                                     ctx.limits.model_concurrency), strict=True):
+        if isinstance(result, AgentFailed):  # those spans stay to the words
+            continue
+        by_span: dict = {}
+        for t in result.output.tags:
+            if 0 <= t.index < len(owners):
+                by_span.setdefault(owners[t.index], []).append(t)
+        for (a, b), tags in by_span.items():
+            names = {t.product for t in tags}
+            if (len(tags) < FRAMES_PER_SPAN or len(names) != 1 or NONE in names or any(t.how == "none" for t in tags)
+                    or not any(t.sure == "yes" for t in tags)):
+                continue
+            name = names.pop()
+            note = next((t.note for t in tags if t.note), "") or "画面里穿着/展示"
+            out.setdefault(name, []).append(Block(start_ms=a, end_ms=b, confidence="medium",
+                                                  evidence=[f"画面：{note}"[:80]]))
+    return out
 
 
 # The kind of garment a category names, as an anchor would say it. A replay that never says any of a
@@ -172,8 +244,21 @@ def selling_sentences(ctx: RunContext, asset: str, segments: list[dict],
         check()
         step(f"逐句看画面：{product.name} {_clock(seg['start_ms'])}")
         judged = judge_pictures(ctx, asset, product, seg, kept)  # also stores the frame tags on `seg`
-        out.append({**seg, "sentences": judged, "skipped": skipped})
+        mark = {"quality": "bad"} if shows_other_item(seg.get("frames") or []) else {}
+        out.append({**seg, **mark, "sentences": judged, "skipped": skipped})
     return out
+
+
+OTHER_ITEM_LEAST_FRAMES = 3  # fewer tagged frames say nothing about the stretch
+
+
+def shows_other_item(frames: list[dict]) -> bool:
+    """Do most of a selling stretch's frames show another item than the product it was found for? The stretch was found
+    by what she says (商品定位), and a look-alike is said about alike: 「灰色 V 领针织」 for a pullover and for a cardigan,
+    「一个绿一个焦糖」 for another knit in the product's two colours (亦安时予, 2026-12-04: 91 % of its filed talk was about
+    other items). Such a stretch is filed with quality 'bad' (store.NOT_OTHER_ITEM); the same rule `look` drops blocks by."""
+    said = [f.get("same_item") for f in frames if f.get("same_item")]
+    return len(said) >= OTHER_ITEM_LEAST_FRAMES and sum(x == "no" for x in said) * 2 > len(said)
 
 
 def judge_pictures(ctx: RunContext, asset: str, product: Product, seg: dict, sentences: list[dict]) -> list[dict]:
@@ -327,6 +412,37 @@ def footage_shots(ctx: RunContext, asset: str, product: Product, color: str | No
             quality="good" if clear * 2 >= len(run) else "ok",
             frames=[{"at_ms": f.at_ms, "path": f.path, "shot_type": t.shot_type, "product_visible": t.product_visible,
                      "same_item": t.same_item, "color": t.color} for f, t in run]))
+    if out:  # what each shows, part by part, so a line about the collar finds the collar (agents/parts.py)
+        check()
+        step("细节标注")
+        described = describe_shots(ctx, product, [s.model_dump() for s in out])
+        out = [s.model_copy(update={"evidence": described[n][0], "text": described[n][1]}) if n in described else s
+               for n, s in enumerate(out)]
+    return out
+
+
+CLIPS_PER_CALL = 4  # product clips described in one 素材细节标注 call, two frames each
+
+
+def describe_shots(ctx: RunContext, product: Product, shots: list[dict]) -> dict[int, tuple[list[str], str]]:
+    """{position in `shots`: (parts in view, a short note)} from two of each clip's saved frames (agents/parts.py).
+    `shots`: segments as dicts with `frames` (paths on disk). A failed call leaves its clips undescribed."""
+    from .agents.parts import ClipFrames, PartsAgent, PartsInput
+
+    todo = []
+    for n, s in enumerate(shots):
+        paths = [f["path"] for f in (s.get("frames") or []) if f.get("path")]
+        if paths:  # the second and the second-to-last frame: past the start, before the end
+            picks = [paths[len(paths) // 3], paths[(2 * len(paths)) // 3]] if len(paths) > 2 else paths[:2]
+            todo.append((n, list(dict.fromkeys(picks))))
+    inputs = [PartsInput(product=product.name, category=product.category or "",
+                         clips=[ClipFrames(index=n, paths=p) for n, p in todo[k:k + CLIPS_PER_CALL]])
+              for k in range(0, len(todo), CLIPS_PER_CALL)]
+    out: dict[int, tuple[list[str], str]] = {}
+    for result in PartsAgent().run_many(inputs, ctx.models, ctx.store, ctx.limits.model_concurrency):
+        if isinstance(result, AgentFailed):
+            continue
+        out |= {c.index: (c.parts, f"{c.how}｜{c.note}"[:200]) for c in result.output.clips}
     return out
 
 

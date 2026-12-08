@@ -63,7 +63,8 @@ class Caption(Part):
 class Overlay(Part):
     """Text over the picture besides the captions: the opening title, the fabric's percentages."""
 
-    kind: Literal["title", "subtitle", "number", "label", "note"]
+    # host: the anchor's tag in the top corner (her figure, name, height/weight); progress: the daisy along the bottom
+    kind: Literal["title", "subtitle", "number", "label", "note", "host", "progress"]
     text: str
     start_ms: Ms
     end_ms: Ms
@@ -86,6 +87,11 @@ class Cutout(Part):
     bottom: int
     height: int
     speed: float = 1.0
+    # one picture of her, held (the editors' outfit sticker), cut out by the person segmenter (workers/segment.py);
+    # `in_ms` first, then `other_ms` in turn, until one gives her whole figure. plate_ms is not used then
+    still: bool = False
+    other_ms: list[Ms] = []
+    outfit_ms: Ms | None = None  # a moment of her in the product (one of her lines): the still must be in the same outfit
 
 
 class EndCard(Part):
