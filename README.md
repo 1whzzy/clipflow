@@ -12,6 +12,12 @@ Turns a product and its footage into a finished vertical selling video for Douyi
 | `config.yaml` | Paths, output spec and the rule library |
 | `products/`, `jobs/` | Product sheets and prototype job files |
 
+## 成片效果展示
+
+**檀色迟昏 · 色卡优化版** · 约 36 秒 · 1080 × 1920
+
+[查看展示页](https://github.com/1whzzy/clipflow/releases/tag/demo-tanse-chihun-1210) · [下载 MP4](https://github.com/1whzzy/clipflow/releases/download/demo-tanse-chihun-1210/tanse-chihun-demo.mp4)
+
 ## Setup
 
 ```powershell
