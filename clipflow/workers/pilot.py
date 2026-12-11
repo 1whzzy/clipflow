@@ -465,6 +465,39 @@ class PilotFrames:
         return frames
 
 
+    def standing(self, asset_id: str, start_ms: int, end_ms: int) -> bool | None:
+        """Is her whole figure standing in the picture through this stretch, by the person segmenter (STANDING_FPS a
+        second)? None when it can't be told (no segmenter). The face and body detectors behind `absent` lose her at
+        full length (寒屿清川, 2026-12-09: found in half the frames, so all 26 head-to-foot moments the look step had
+        tagged counted as her out of the picture, and the opening fell back to her half-length, hands busy)."""
+        from .segment import available
+
+        if not available():
+            return None
+        try:
+            seen = self._once(("standing3", asset_id, start_ms, end_ms),
+                              lambda video: _standing_frames(video, start_ms, end_ms))
+        except Exception:  # noqa: BLE001  not measured
+            return None
+        # in view throughout, head to foot where it starts: walking at the camera she fills the frame by the end
+        # (人间晚秋's approved opening, 2026-12-09), which is the editors' shot, not her out of it
+        return (bool(seen) and sum(p for p, _ in seen) >= STANDING_SHARE * len(seen)
+                and any(w for _, w in seen[:STANDING_START]))
+
+    def standing_full(self, asset_id: str, start_ms: int, end_ms: int) -> bool:
+        """For a planned studio opening, require visible feet throughout instead of at one point."""
+        from .segment import available
+
+        if not available():
+            return False
+        try:
+            seen = self._once(("standing-full", asset_id, start_ms, end_ms),
+                              lambda video: _standing_frames(video, start_ms, end_ms, feet_inside=True))
+        except Exception:  # noqa: BLE001  unverified opening
+            return False
+        return (len(seen) >= 2 and all(whole for _, whole in seen[:2])
+                and all(present for present, _ in seen) and sum(whole for _, whole in seen) * 2 >= len(seen))
+
     def absent(self, asset_id: str, start_ms: int, end_ms: int, min_ms: int | None = None) -> list[tuple[int, int]]:
         """Cache the presence check per source window, including when matching footage again."""
         seen = self._once(("seen", asset_id, start_ms, end_ms), lambda video: in_picture(video, start_ms, end_ms))
@@ -503,6 +536,33 @@ def _full_length_seconds(video: Path, chunk: int) -> list[int]:
         faces = [b for d in (front, side) for b in d.detectMultiScale(g, 1.1, 5, minSize=(16, 16)) if b[1] < h * 0.5]
         if faces and 0 < max(b[2] for b in faces) / w < FULL_FACE:
             out.append(start + k * 1000)
+    return out
+
+
+STANDING_FPS = 2
+STANDING_SHARE = 0.75  # of the frames looked at must show her: a turn may lose her for one
+STANDING_START = 2  # one of the first frames (0.5 s) must show her whole figure inside the frame: the first impression
+IN_VIEW = 0.02  # of the frame her figure covers at least: in view
+SIDE_MARGIN = 0.02  # of the width: a figure touching the side is her walking in or out (一帘竹吟, 2026-12-09)
+
+
+def _standing_frames(video: Path, start_ms: int, end_ms: int, *, feet_inside=False) -> list[tuple[bool, bool]]:
+    """(in view, her whole figure inside the frame) for each frame looked at."""
+    import numpy as np
+
+    from .cutout import _read, whole_figure
+    from .segment import person
+
+    frames = _read(common.ffmpeg_bin(), video, start_ms, max(0.5, (end_ms - start_ms) / 1000), STANDING_FPS)
+    out = []
+    for im in frames:
+        soft = person(im)
+        ys, xs = np.where(soft > 0.5)
+        h, w = soft.shape
+        inside = bool(len(xs)) and bool(xs.min() > SIDE_MARGIN * w and xs.max() < (1 - SIDE_MARGIN) * w)
+        if feet_inside:
+            inside = inside and bool(ys.max() < 0.976 * h)
+        out.append((bool((soft > 0.5).mean() >= IN_VIEW), bool(whole_figure(soft)) and inside))  # plain bools: cached as JSON
     return out
 
 
@@ -629,6 +689,20 @@ class YamlCatalog:
 
     def ids(self) -> list[str]:
         return sorted(p.stem for p in (ROOT / "products").glob("*.yaml"))
+
+    def presenter_footage(self, product_id: str) -> list[str]:
+        """Catalog-confirmed presenter takes without carrying local paths into model prompts."""
+        try:
+            return _product_yaml(product_id).get("presenter_footage") or []
+        except KeyError:
+            return []
+
+    def model_footage(self, product_id: str) -> dict[str, list[str]]:
+        """Verified try-on clips by variant, kept separate from the livestream presenter."""
+        try:
+            return _product_yaml(product_id).get("model_footage") or {}
+        except KeyError:
+            return {}
 
 
 # prototype shot tags → contract shot types
@@ -829,7 +903,8 @@ def _settle_level(path: Path, target: float) -> None:
         if not m or not _finite(m.get("input_i")):
             return
         gain = target - float(m["input_i"])
-        if abs(gain) <= LEVEL_CLOSE:
+        tp = float(m["input_tp"]) if _finite(m.get("input_tp")) else -2.0
+        if abs(gain) <= LEVEL_CLOSE and tp <= -1.5:
             return
         _run([common.ffmpeg_bin(), "-loglevel", "error", "-y", "-i", path, "-af",
               f"volume={max(-6.0, min(6.0, gain)):.2f}dB,alimiter=limit=0.82:level=false", "-c:a", "pcm_s16le", tmp])
@@ -893,7 +968,7 @@ class PilotRenderer:
 
     def _part(self, item, audio, enc) -> tuple[Path, bool]:
         """One shot as a 1080x1920/30fps clip with its audio. Cached by content → partial re-render."""
-        key = hashlib.sha256(json.dumps([item.model_dump(exclude={"at_ms"}),
+        key = hashlib.sha256(json.dumps([item.model_dump(exclude={"at_ms", "lift_shadows"}),
                                          audio.model_dump(exclude={"at_ms"}) if audio else None],
                                         sort_keys=True).encode()).hexdigest()[:16]
         # .mov with PCM audio: exact to the sample. AAC parts each carried ~35 ms of encoder padding,
@@ -947,16 +1022,23 @@ class PilotRenderer:
 
     def _finished_part(self, item, frames: int, enc, cutouts=()) -> tuple[Path, bool]:
         """One picture with the house finish, without sound. Cached by content like `_part`."""
-        from .cutout import placed
+        from .cutout import CUTOUT_VERSION, DETAIL_FRAME_VERSION, placed
         from .finish_render import finished_frames
 
         end = item.at_ms + frames * 1000 / FPS
         cutouts = [(c, seq) for c, seq in cutouts if c.at_ms < end and item.at_ms < c.end_ms]
-        from .cutout import CUTOUT_VERSION
-
         over = [[f"cut-{CUTOUT_VERSION}", item.at_ms, c.model_dump()] for c, _ in cutouts]
-        key = hashlib.sha256(json.dumps(["finish-2", frames, item.model_dump(exclude={"at_ms", "shot_seq", "out_ms"}),
-                                         *over], sort_keys=True).encode()).hexdigest()[:16]
+        if item.frame or item.focus_windows:
+            over.append([f"detail-frame-{DETAIL_FRAME_VERSION}"])
+        attrs = item.model_dump(exclude={"at_ms", "shot_seq", "out_ms"})
+        if not item.frame:
+            del attrs["frame_style"]
+        if not item.focus_windows:
+            del attrs["focus_windows"]
+        if not attrs["lift_shadows"]:
+            del attrs["lift_shadows"]  # unchanged pictures keep their existing cache keys
+        key = hashlib.sha256(json.dumps(["finish-2", frames, attrs, *over],
+                                         sort_keys=True).encode()).hexdigest()[:16]
         out = self.cache / f"f{key}.mp4"
         if out.exists():
             if _playable(out):
@@ -1196,15 +1278,20 @@ class NoTTS:
 
 @dataclass
 class WindowsTTS:
-    """Stand-in voice for the pilot: Windows' built-in zh-CN voice (offline, robotic). It proves the
-    material-mode path end to end; the real TTS service is an open question. One WAV per line,
-    cached by text + voice, so a re-render doesn't re-synthesise."""
+    """Local speech with Windows voices by default and an optional VoxCPM2 clone.
+
+    Each voice caches one WAV per line for reuse on later renders.
+    """
 
     voice: str = "Microsoft Huihui Desktop"
     out: Path = ROOT / "pilot" / "work" / "tts"
 
     def speak(self, run_id, lines, voice=None):
-        import wave
+        if voice == "voxcpm2":
+            from .tts_clone import synthesize
+
+            waves = synthesize(self.out, [line.text for line in lines], common.gpu_slot)
+            return [self._clip(wav, line.text) for wav, line in zip(waves, lines, strict=True)]
 
         voice = voice or self.voice
         script = Path(__file__).with_name("tts_windows.ps1")
@@ -1221,10 +1308,14 @@ class WindowsTTS:
                     _run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
                           "-TextFile", txt, "-OutFile", part, "-Voice", voice])
                     os.replace(part, wav)
-            first, last = _voiced(wav)
-            clips.append(AudioItem(kind="voice", asset_id=str(wav.relative_to(ROOT)).replace("\\", "/"),
-                                   in_ms=max(0, first - 40), out_ms=last + pause_after(line.text), at_ms=0))
+            clips.append(self._clip(wav, line.text))
         return clips
+
+    @staticmethod
+    def _clip(wav: Path, text: str) -> AudioItem:
+        first, last = _voiced(wav)
+        return AudioItem(kind="voice", asset_id=wav.relative_to(ROOT).as_posix(),
+                         in_ms=max(0, first - 40), out_ms=last + pause_after(text), at_ms=0)
 
 
 def _voiced(wav: Path) -> tuple[int, int]:

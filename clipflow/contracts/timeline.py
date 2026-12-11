@@ -21,6 +21,12 @@ class Canvas(Part):
     voice_gate: bool = False
 
 
+class FocusWindow(Part):
+    start_ms: Ms  # offset from the start of its finished picture
+    end_ms: Ms
+    box: tuple[float, float, float, float]
+
+
 class VideoItem(Part):
     shot_seq: int
     asset_id: str
@@ -31,6 +37,7 @@ class VideoItem(Part):
     room_ms: Ms = 0  # usable footage after out_ms (a replay picture played slightly faster needs it)
     # the finish (clipflow/finish.py); the defaults are the plain picture
     live: bool = False  # from the replay
+    lift_shadows: bool = False  # mild tonal lift on dark product footage
     zoom: tuple[float, float] = (1.0, 1.0)  # at its start and end
     focus: tuple[float, float] = (0.5, 0.5)  # what the zoom is centred on, as shares of the frame
     punch: bool = False  # a short settle at its start (a new section)
@@ -38,6 +45,8 @@ class VideoItem(Part):
     smooth: Literal["none", "speed", "interpolate"] = "none"
     speed: float = 1.0  # how much faster than it happened it is played
     frame: tuple[float, float, float, float] | None = None  # (centre x, y, width, height): sharp in here, blurred around
+    frame_style: Literal["corners", "spotlight"] = "corners"
+    focus_windows: list[FocusWindow] = []  # transient focus effects on a continuous picture
 
 
 class AudioItem(Part):
@@ -64,7 +73,7 @@ class Overlay(Part):
     """Text over the picture besides the captions: the opening title, the fabric's percentages."""
 
     # host: the anchor's tag in the top corner (her figure, name, height/weight); progress: the daisy along the bottom
-    kind: Literal["title", "subtitle", "number", "label", "note", "host", "progress"]
+    kind: Literal["title", "subtitle", "number", "label", "note", "host", "progress", "sticker", "watermark", "swatch"]
     text: str
     start_ms: Ms
     end_ms: Ms
@@ -112,6 +121,7 @@ class Timeline(Contract):
     cutouts: list[Cutout] = []
     tempo: float = 1.0  # her voice is played this much faster; every time here is already the finished one
     finished: bool = False  # the house style (clipflow/finish.py) has been applied
+    hide_product_specs: bool = False  # suppress spec text at render time; keep captions for speech QC
     end_card: EndCard | None = None
     fade_out_ms: Ms = 0  # picture and sound fade out over the end of the timeline
 

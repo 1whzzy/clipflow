@@ -11,9 +11,12 @@ and samples are in workers/finish_render.py.
 import re
 
 from .agents.captions import splits_phrase
-from .contracts import AudioItem, Overlay, Product, Timeline, VideoItem
+from .contracts import AssetRange, AudioItem, Overlay, Product, Timeline, VideoItem
+from .contracts.timeline import FocusWindow
 
-KEEP_PAUSE_MS = 180  # what is left of a pause between two phrases
+KEEP_PAUSE_MS = 240  # what is left of a pause between two phrases (190 ms at 1.25x)
+KEEP_AFTER_MS = 60  # of it, right after the phrase before; the rest is its end, where she breathes in for the next
+# (2026-12-08: the middle was cut out, so a breath was cut in two: 「…很亮啊⟨h|h⟩你里面…」; the user asked for natural breaths)
 TIGHTEN_FROM_MS = 420  # pauses at least this long are tightened (the editors' videos: hardly any over 400 ms)
 ON_LIPS_FROM_MS = 550  # while her lips are in view, only these: a cut there shows
 LONG_PAUSE_MS = 900
@@ -21,7 +24,7 @@ HELD_PAUSE_MS = 900  # a pause this long inside a phrase is tightened too, to KE
 KEEP_HELD_MS = 300
 WORTH_A_CUT_MS = 900
 EDGE_MS = 250  # a bit of her picture this short at a cut is absorbed by its neighbour
-TAIL_MS = 350  # after the last word
+TAIL_MS = 600  # breathing room after the last word so the ending doesn't cut off abruptly
 MIN_CUE_MS = 420
 AT_PHRASE_MS = 250  # how far from a pause a caption may start and still be what the pause is for
 
@@ -98,7 +101,7 @@ def cuts_for(tl: Timeline, pauses, chars: dict | None = None) -> list[tuple[int,
                 continue
             keep = KEEP_HELD_MS if held else KEEP_PAUSE_MS
             if e - s >= (ON_LIPS_FROM_MS if on_lips else TIGHTEN_FROM_MS):
-                cuts.append((x + keep // 2, y - keep + keep // 2))
+                cuts.append((x + KEEP_AFTER_MS, y - (keep - KEEP_AFTER_MS)))
     return sorted(cuts)
 
 
@@ -151,7 +154,7 @@ def tighten(tl: Timeline, cuts: list[tuple[int, int]]) -> Timeline:
     return tl.model_copy(update={"video": video, "audio": audio, "captions": captions})
 
 
-JOIN_PAUSE_MS = 200  # added where one line meets a line from elsewhere in the replay (160 ms once played at 1.25x)
+JOIN_PAUSE_MS = 350  # added where one line meets a line from elsewhere in the replay, at most (280 ms at 1.25x)
 # Measured 2026-12-03 (人间晚秋): from the end of one line to the start of the next only 60-80 ms was quiet, a pause
 # inside a phrase, so a new sentence followed straight on and the join sounded rushed; the editors' pauses at a
 # sentence end are 200-400 ms. The replay seldom has that much clean quiet to borrow (she runs on, or says 「对」), so
@@ -193,11 +196,18 @@ def steady(tl: Timeline, hold_ms: int = HOLD_MS) -> Timeline:
     return tl.model_copy(update={"video": out})
 
 
-JOIN_TARGET_MS = 300  # the whole pause at a join, the silence the cuts left included (240 ms at 1.25x)
-JOIN_LEAST_MS = 100  # added at every join all the same: two lines 116 ms apart ran together, and the listening check
+JOIN_TARGET_MS = 400  # the whole pause at a join, the silence the cuts left included (320 ms at 1.25x)
+JOIN_LEAST_MS = 150  # added at every join all the same: two lines 116 ms apart ran together, and the listening check
 # lost the end of the first (「…羽绒服啊」 + 「基础又好穿」, 红蔷迷梦 2026-12-04)
 # Measured 2026-12-04: the cuts already leave 150-360 ms of quiet at a join, and 200 ms more made 416-448 ms pauses
 # (一帘竹吟) where the editors' longest are 250-290 ms; so only what is missing is added.
+# 2026-12-08 (人间晚秋, the user: "make the breaths and pauses sound natural"): measured in the finished video the
+# pauses at its 7 joins were 256, 192, 0, 128, 192, 64, 256 ms — two sentences ran straight on — and each was a
+# 60 ms piece of the room looped, not her. Now a join's pause is at least JOIN_LEAST_MS longer, up to JOIN_TARGET_MS,
+# and is her own sound from just before the next line (join_lead: her breath, the room) wherever the replay is
+# quiet there; the looped room only makes up what that can't.
+LEAD_AFTER_MS = 80  # a borrowed lead starts this long after the word before it in the replay has stopped
+LEAD_MOST_MS = 400
 
 
 def join_quiet(tl: Timeline, pauses) -> dict[int, int]:
@@ -225,7 +235,30 @@ def join_quiet(tl: Timeline, pauses) -> dict[int, int]:
     return out
 
 
-def breathe(tl: Timeline, pause_ms: int = JOIN_PAUSE_MS, quiet: dict[int, int] | None = None) -> Timeline:
+def join_lead(tl: Timeline, pauses) -> dict[int, int]:
+    """{join: ms of the replay just before the next line's first sound where nobody speaks}: what of its own sound
+    (her breath, the room) can be played in the pause before it. `pauses` as for join_quiet."""
+    out = {}
+    live = [a for a in tl.audio if a.kind == "live"]
+    for j in line_joins(tl):
+        nxt = next((a for a in live if a.at_ms == j), None)
+        if nxt is None:
+            continue
+        try:
+            try:
+                found = pauses(nxt.asset_id, nxt.in_ms, nxt.out_ms, edges=True)
+            except TypeError:
+                found = pauses(nxt.asset_id, nxt.in_ms, nxt.out_ms)
+        except Exception:  # noqa: BLE001  not measured: none borrowed
+            continue
+        room = max((nxt.in_ms - s - LEAD_AFTER_MS for s, e in found if s < nxt.in_ms <= e + 40), default=0)
+        if room > 0:
+            out[j] = min(room, LEAD_MOST_MS, nxt.in_ms)
+    return out
+
+
+def breathe(tl: Timeline, pause_ms: int = JOIN_PAUSE_MS, quiet: dict[int, int] | None = None,
+            lead: dict[int, int] | None = None) -> Timeline:
     """A sentence's pause at every line join: what comes after moves on by `pause_ms`, or by what is missing of
     JOIN_TARGET_MS when `quiet` ({join: ms of quiet already there}, join_quiet) says. The picture that starts at the
     join starts that much sooner, and her own picture for the new line from that much earlier in the replay (her lips
@@ -240,6 +273,12 @@ def breathe(tl: Timeline, pause_ms: int = JOIN_PAUSE_MS, quiet: dict[int, int] |
     def shift(t: int) -> int:
         return t + sum(add[j] for j in joins if t >= j)
 
+    lead = lead or {}
+
+    def voiced(a: AudioItem) -> AudioItem:  # the line after a join starts sooner, on her own sound before it
+        use = min(add[a.at_ms], lead.get(a.at_ms, 0)) if a.at_ms in joins and a.kind == "live" else 0
+        return a.model_copy(update={"at_ms": shift(a.at_ms) - use, "in_ms": a.in_ms - use})
+
     video = []
     for v in tl.video:
         s, e = v.at_ms, v.at_ms + _len(v)
@@ -248,9 +287,45 @@ def breathe(tl: Timeline, pause_ms: int = JOIN_PAUSE_MS, quiet: dict[int, int] |
         src = max(0, v.in_ms - back)
         video.append(v.model_copy(update={"at_ms": start, "in_ms": src, "out_ms": src + end - start}))
     return tl.model_copy(update={
-        "video": video, "audio": [a.model_copy(update={"at_ms": shift(a.at_ms)}) for a in tl.audio],
+        "video": video, "audio": [voiced(a) for a in tl.audio],
         "captions": [c.model_copy(update={"start_ms": shift(c.start_ms), "end_ms": shift(c.end_ms - 1) + 1})
                      for c in tl.captions]})  # one ending at the join goes with its words, not over the pause
+
+
+VOICE_PAUSE_MS = 180  # natural breath between distinct TTS voice lines in material mode
+
+
+def breathe_voice(tl: Timeline, pause_ms: int = VOICE_PAUSE_MS) -> Timeline:
+    """Add a brief natural pause between distinct TTS clips in material mode, keeping cuts on phrase edges."""
+    if pause_ms <= 0:
+        return tl
+    joins, prev = [], None
+    for a in sorted(tl.audio, key=lambda a: a.at_ms):
+        if a.kind != "voice":
+            prev = None
+            continue
+        if prev is not None and a.asset_id != prev.asset_id and a.at_ms > prev.at_ms:
+            joins.append(a.at_ms)
+        prev = a
+    if not joins:
+        return tl
+
+    def shift(t: int) -> int:
+        return t + sum(pause_ms for j in joins if t >= j)
+
+    video = []
+    for v in tl.video:
+        s, e = v.at_ms, v.at_ms + _len(v)
+        # Video ends at a join: hold the outgoing picture through the breath so the next cut lands on the new line.
+        start = shift(s)
+        end = shift(e) if e in joins else shift(e - 1) + 1
+        video.append(v.model_copy(update={"at_ms": start, "out_ms": v.in_ms + end - start}))
+    return tl.model_copy(update={
+        "video": video,
+        "audio": [a.model_copy(update={"at_ms": shift(a.at_ms)}) for a in tl.audio],
+        "captions": [c.model_copy(update={"start_ms": shift(c.start_ms), "end_ms": shift(c.end_ms - 1) + 1})
+                     for c in tl.captions],
+    })
 
 
 # ---- captions -------------------------------------------------------------------------------------
@@ -349,10 +424,13 @@ def finish_pictures(tl: Timeline, face=None) -> Timeline:
                 z0, z1 = z1, z0
             focus, prev_z = _centre(box, max(z0, z1)), z1
         else:
-            z0, z1 = (1.0, 1.04) if n % 2 == 0 else (1.04, 1.0)
+            if n == 0 and not live_assets:
+                z0, z1 = (1.0, 1.09)
+            else:
+                z0, z1 = (1.0, 1.045) if n % 2 == 0 else (1.045, 1.0)
             focus, prev_z = (0.5, 0.5), None
-        if 0 < n < len(tl.video) - 1:  # straight cuts: keyframes only at the opening and the ending, as the editors
-            z1 = z0  # do (2026-12-03, asked: 「开头结尾加点关键帧，其它的转场不做硬性标准…直接拼接」); a picture in between holds
+        if 0 < n < len(tl.video) - 1 and (live_assets or v.frame or v.focus_windows):
+            z1 = z0
         punch = False
         smooth = "none" if not replay else "speed" if v.room_ms and not synced else "interpolate"
         out.append(v.model_copy(update={"zoom": (round(z0, 3), round(z1, 3)), "focus": focus, "punch": punch,
@@ -367,7 +445,8 @@ DETAILS = ("袖口", "领口", "领子", "翻领", "立领", "毛领", "帽子",
            "连帽", "V领", "威领", "圆领", "高领", "绵羊毛", "羊毛", "羊绒", "驼绒", "毛呢", "灯芯绒", "丝绒", "针织")
 FRAMES = 2  # at most this many in one video
 FRAME_ASKS = 4
-MIN_FRAME_MS = 700
+MIN_FRAME_MS = 1200  # on screen: 0.7 s was a flash (奶芙蜜桃, 2026-12-09: 0.69 s)
+LEAD_LEAST_MS = 1000  # of the plain picture before a frame: less, and the frame starts with the picture (一帘竹吟: 0.67 s)
 MAX_FRAME_ZOOM = 1.6
 HELD = 0.35  # how much the detail's two boxes must overlap
 CAPTION_TOP = 0.72  # where a caption at the bottom starts, as a share of the height
@@ -386,9 +465,10 @@ def detail_frames(tl: Timeline, find, busy=lambda text: False) -> Timeline:
         for c in tl.captions:
             word = next((w for w in DETAILS if w in c.text), None)
             if word and v.at_ms <= c.start_ms < end - MIN_FRAME_MS and not busy(c.text):
+                start = v.at_ms if c.start_ms - v.at_ms < LEAD_LEAST_MS else c.start_ms
                 stop = next((d.start_ms for d in tl.captions if d.start_ms >= c.end_ms - 60), end)
-                stop = end if end - stop < 500 or stop - c.start_ms < MIN_FRAME_MS else stop
-                asks.append((i, c.start_ms, stop, word, c.text))
+                stop = end if end - stop < LEAD_LEAST_MS or stop - start < MIN_FRAME_MS else stop
+                asks.append((i, start, stop, word, c.text))
                 break
         if len(asks) == FRAME_ASKS:
             break
@@ -406,7 +486,7 @@ def detail_frames(tl: Timeline, find, busy=lambda text: False) -> Timeline:
         parts = [v.model_copy(update={"out_ms": v.in_ms + a - v.at_ms})] if a - v.at_ms >= 1 else []
         parts.append(v.model_copy(update={"at_ms": a, "in_ms": v.in_ms + a - v.at_ms, "out_ms": v.in_ms + b - v.at_ms,
                                           "zoom": (z, round(z + 0.01, 3)), "focus": focus, "frame": frame,
-                                          "punch": False}))
+                                          "frame_style": "spotlight", "punch": False}))
         if v.at_ms + _len(v) > b:
             parts.append(v.model_copy(update={"at_ms": b, "in_ms": v.in_ms + b - v.at_ms, "punch": False}))
         video[i:i + 1] = parts
@@ -417,8 +497,14 @@ def detail_frames(tl: Timeline, find, busy=lambda text: False) -> Timeline:
 
 def _held(one, two) -> tuple[float, float, float, float] | None:
     """Both boxes around the same place (it stayed in view): the two together; else None."""
-    if not one or not two:
+    if not all(box and len(box) == 4 and 0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1
+               for box in (one, two)):
         return None
+    # A fixed frame would visibly lag a detail that moves, even if the two boxes still overlap.
+    for low, high in ((0, 2), (1, 3)):
+        span = max(one[high] - one[low], two[high] - two[low])
+        if abs(one[low] + one[high] - two[low] - two[high]) > 0.65 * span:
+            return None
     w = min(one[2], two[2]) - max(one[0], two[0])
     h = min(one[3], two[3]) - max(one[1], two[1])
     both = max(0.0, w) * max(0.0, h)
@@ -426,6 +512,94 @@ def _held(one, two) -> tuple[float, float, float, float] | None:
     if both / (area(one) + area(two) - both) < HELD:
         return None
     return min(one[0], two[0]), min(one[1], two[1]), max(one[2], two[2]), max(one[3], two[3])
+
+
+def editorial_focus(tl: Timeline, find) -> Timeline:
+    """Locate the parts spoken over the finished pictures; effects do not split either track."""
+    candidates = []
+    structural = ("下摆", "袖口", "拉链", "门襟", "口袋", "纽扣", "扣子")
+    for index, shot in enumerate(tl.video[1:], 1):
+        if shot.frame or shot.focus_windows:
+            continue
+        shot_end = shot.at_ms + _len(shot)
+        for cue in tl.captions:
+            if not shot.at_ms <= cue.start_ms < shot_end:
+                continue
+            part = next((word for word in DETAILS if word in cue.text), None)
+            stop = min(cue.end_ms, shot_end, cue.start_ms + 1900)
+            if not part or stop - cue.start_ms < 950:
+                continue
+            priority = (2 if part in structural else 0) + (2 if "防风" in cue.text or "收口" in cue.text else 0)
+            candidates.append((priority, index, cue, stop, part))
+    candidates.sort(key=lambda candidate: (-candidate[0], candidate[2].start_ms))
+    # Look at two points within each candidate, including multiple phrases in a single picture.
+    chosen, seen = [], set()
+    for candidate in candidates:
+        _, index, _, _, part = candidate
+        key = (index, part)
+        if key not in seen:
+            chosen.append(candidate)
+            seen.add(key)
+        if len(chosen) == FRAME_ASKS:
+            break
+    probes = [
+        (shot.asset_id, shot.in_ms + round((cue.start_ms - shot.at_ms + (stop - cue.start_ms) * fraction)
+                                           * shot.speed), part, cue.text)
+        for _, index, cue, stop, part in chosen for shot in [tl.video[index]] for fraction in (0.27, 0.72)
+    ]
+    if not probes:
+        return tl
+    boxes = find(probes)
+    video = list(tl.video)
+    top_cues = set()
+    used_parts = set()
+    for n, (_, index, cue, stop, part) in enumerate(chosen):
+        shot = video[index]
+        if part in used_parts or not (held := _held(boxes[2 * n], boxes[2 * n + 1])):
+            continue
+        # Keep the target inside the frame across the zoom range of this whole emphasis interval.
+        projected = [_project_focus(held, shot, at) for at in (cue.start_ms, stop)]
+        x0, y0 = (min(box[k] for box in projected) for k in (0, 1))
+        x1, y1 = (max(box[k] for box in projected) for k in (2, 3))
+        area = (x1 - x0) * (y1 - y0)
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(1, x1), min(1, y1)
+        width, height = x1 - x0, y1 - y0
+        if not (0.08 <= width <= 0.78 and 0.06 <= height <= 0.56 and width * height >= area * 0.82):
+            continue
+        box = ((x0 + x1) / 2, (y0 + y1) / 2, width + 0.025, height + 0.025)
+        window = FocusWindow(start_ms=cue.start_ms - shot.at_ms, end_ms=stop - shot.at_ms, box=box)
+        if any(w.start_ms < window.end_ms and window.start_ms < w.end_ms for w in shot.focus_windows):
+            continue
+        video[index] = shot.model_copy(update={"focus_windows": [*shot.focus_windows, window]})
+        used_parts.add(part)
+        if y1 > CAPTION_TOP:
+            top_cues.add(cue.start_ms)
+        if len(used_parts) >= FRAMES:
+            break
+    if top_cues:
+        ordered_top = sorted(top_cues)
+        bridged_ranges = []
+        for a, b in zip(ordered_top, ordered_top[1:], strict=False):
+            if b - a <= 3500:
+                bridged_ranges.append((a, b))
+        captions = [
+            c.model_copy(update={"position": "top"})
+            if c.start_ms in top_cues or any(a <= c.start_ms <= b for a, b in bridged_ranges)
+            else c
+            for c in tl.captions
+        ]
+    else:
+        captions = list(tl.captions)
+    return tl.model_copy(update={"video": video, "captions": captions})
+
+
+def _project_focus(box, shot: VideoItem, at: int) -> tuple:
+    from .workers.finish_render import ease
+
+    f = ease((at - shot.at_ms) / _len(shot))
+    zoom = shot.zoom[0] + (shot.zoom[1] - shot.zoom[0]) * f
+    origin = [min(max(c - 0.5 / zoom, 0), 1 - 1 / zoom) for c in shot.focus]
+    return tuple((v - origin[k % 2]) * zoom for k, v in enumerate(box))
 
 
 def frame_for(box) -> tuple[float, tuple[float, float], tuple[float, float, float, float]] | None:
@@ -565,7 +739,8 @@ def finish(tl: Timeline, product: Product, pauses=None, face=None, title: str = 
            accent: str = "", look: str = "", details=None, hosts: dict | None = None, mascot: bool = False) -> Timeline:
     if pauses:
         tl = tighten(tl, cuts_for(tl, pauses, chars))
-    tl = steady(breathe(tl, quiet=join_quiet(tl, pauses) if pauses else None))
+    tl = steady(breathe(tl, quiet=join_quiet(tl, pauses) if pauses else None,
+                        lead=join_lead(tl, pauses) if pauses else None))
     tl = tl.model_copy(update={"captions": [c.model_copy(update={"text": on_screen(with_percent(c.text, product))})
                                             for c in tl.captions]})
     tl = finish_pictures(tl, face)
@@ -580,7 +755,7 @@ def finish(tl: Timeline, product: Product, pauses=None, face=None, title: str = 
                                              *tl.video[1:]]})
     last = tl.video[-1]
     tl = tl.model_copy(update={"video": [*tl.video[:-1], last.model_copy(update={"out_ms": last.out_ms + TAIL_MS})],
-                               "fade_out_ms": min(tl.fade_out_ms, TAIL_MS - 50), "finished": True})
+                               "fade_out_ms": max(min(tl.fade_out_ms, TAIL_MS - 100), 400), "finished": True})
     box = face(tl.video[0].asset_id, tl.video[0].in_ms + 700) if title and face and tl.video[0].live else None
     out = overlays(tl, product, min(opening, 2600), title, accent, look, box)
     end = tl.duration_ms
@@ -591,6 +766,162 @@ def finish(tl: Timeline, product: Product, pauses=None, face=None, title: str = 
     if mascot:
         out.append(Overlay(kind="progress", text="", start_ms=0, end_ms=end, x=70, y=1868, size=44))
     return tl.model_copy(update={"overlays": out})
+
+
+CALLOUT_HINTS = (
+    ("毛领的一个拼接", "毛领拼接"),
+    ("拼接的狐狸毛领", "毛领拼接"),
+    ("拼接的毛领", "毛领拼接"),
+    ("毛领拼接", "毛领拼接"),
+    ("比较低的领子", "低领设计"),
+    ("蓬松度", "蓬松轮廓"),
+    ("双拉头拉链", "双头拉链"),
+    ("双拉头的拉链", "双头拉链"),
+    ("双头拉链", "双头拉链"),
+    ("磁吸扣", "磁吸扣"),
+    ("一贴一吸", "磁吸扣"),
+    ("松紧的一个防风下摆", "下摆收口"),
+    ("防风下摆", "下摆收口"),
+    ("撞色圆领", "撞色圆领"),
+    ("撞色领", "撞色圆领"),
+    ("圆领偏偏换了个颜色", "撞色圆领"),
+    ("细条纹", "细条纹设计"),
+    ("版型宽松", "宽松版型"),
+    ("宽松得刚刚好", "宽松版型"),
+    ("中长款", "中长款版型"),
+    ("层次感", "叠穿有层次"),
+    ("露出内搭就有层次", "叠穿有层次"),
+    ("韩系感", "韩系氛围感"),
+    ("黄黑皮", "黄黑皮显白"),
+    ("巨显白", "黄黑皮显白"),
+    ("很显白", "上身显白"),
+    ("不显壮", "显瘦不显壮"),
+    ("不臃肿", "显瘦不臃肿"),
+    ("显瘦", "上身显瘦"),
+    ("颜色高级", "高级配色"),
+    ("穿上身之后", "上身看版型"),
+    ("一上身", "上身看版型"),
+    ("上身效果", "上身看版型"),
+    ("穿起来", "上身看版型"),
+    ("凹造型", "上身看版型"),
+    ("有氛围感", "上身看版型"),
+    ("氛围感", "上身看版型"),
+)
+CALLOUT_PARTS = {
+    "毛领拼接": {"毛领", "领口", "领子"},
+    "低领设计": {"领口", "领子"},
+    "撞色圆领": {"领口", "领子", "圆领"},
+    "双头拉链": {"拉链"},
+    "磁吸扣": {"磁吸扣", "扣子", "纽扣", "按扣"},
+    "下摆收口": {"下摆"},
+}
+WORN_CALLOUTS = {"上身看版型", "蓬松轮廓"}
+PRODUCT_CALLOUTS = {
+    "细条纹设计", "宽松版型", "中长款版型", "叠穿有层次", "韩系氛围感",
+    "黄黑皮显白", "上身显白", "显瘦不显壮", "显瘦不臃肿", "上身显瘦", "高级配色",
+}
+
+
+def showcase_packaging(tl: Timeline, product: Product, hosts: dict, *, title: str,
+                       footage: list[tuple[str, AssetRange]],
+                       presenter_assets: set[str] | None = None) -> Timeline:
+    """Add optional graphics and product-shot movement to a finished timeline."""
+    opening_ms = min(tl.video[1].at_ms if len(tl.video) > 1 else tl.duration_ms, 2400)
+    out = [item for item in tl.overlays if item.kind not in ("title", "host")]
+    out.extend(item for item in overlays(tl, product, opening_ms, title=title, look="stack")
+               if item.kind == "title")
+    tag = host_tag(product, hosts) if any(a.kind == "live" for a in tl.audio) else ""
+    if tag:
+        start = max((item.end_ms for item in out if item.kind == "title"), default=0)
+        out.append(Overlay(kind="host", text=tag, start_ms=start, end_ms=tl.duration_ms,
+                           x=68, y=178, size=64, look="editorial"))
+    callouts = _callout_labels(tl, opening_ms, footage, presenter_assets=presenter_assets)
+    out.extend(callout for _, callout in callouts)
+    video = list(tl.video)
+    for index, label in callouts:
+        shot = video[index]
+        if label.text != "上身看版型" and shot.zoom[0] == shot.zoom[1]:
+            start = shot.zoom[0]
+            end = min(start + 0.06, 1.15) if start < 1.15 else start
+            video[index] = shot.model_copy(update={"zoom": (start, round(end, 3))})
+    return tl.model_copy(update={"overlays": out, "video": video})
+
+
+def _callout_labels(tl: Timeline, after_ms: int, footage: list[tuple[str, AssetRange]],
+                    presenter_assets: set[str] | None = None) -> list[tuple[int, Overlay]]:
+    """Place caption-derived labels inside the relevant product insert, clear of other graphics."""
+    labels: list[tuple[int, Overlay]] = []
+    last_at = after_ms - 5000
+    seen: set[str] = set()
+    replays = {audio.asset_id for audio in tl.audio if audio.kind == "live"}
+    for index, shot in enumerate(tl.video[1:-1], start=1):
+        if shot.live or shot.asset_id in replays or shot.frame or _len(shot) < 1400:
+            continue
+        shot_end = min(tl.video[index + 1].at_ms, shot.at_ms + _len(shot))
+        cues = [c for c in tl.captions if shot.at_ms <= c.start_ms < shot_end]
+        candidates = [(c.start_ms, tag) for c in cues for kw, tag in CALLOUT_HINTS
+                      if kw in c.text and tag not in seen]
+        match = next(((at, tag) for at, tag in candidates
+                      if _shot_supports_callout(shot, at - shot.at_ms, tag, footage, presenter_assets)), None)
+        if not match and presenter_assets and shot.asset_id in presenter_assets and "上身看版型" not in seen and cues:
+            match = (cues[0].start_ms, "上身看版型")
+        if not match:
+            continue
+        spoken_at, hit = match
+        start = max(spoken_at + 120, after_ms, 2800)
+        stop = min(start + 2300, shot_end - 80)
+        if start - last_at < 4500 or stop - start < 1100 or any(
+            item.kind in ("label", "number", "sticker") and item.start_ms < stop and start < item.end_ms
+            for item in tl.overlays
+        ) or any(
+            shot.at_ms + window.start_ms < stop and start < shot.at_ms + window.end_ms
+            for window in shot.focus_windows
+        ):
+            continue
+        # A top caption occupies the area immediately above this label.
+        y = 475 if any(c.position == "top" for c in cues) else 390
+        labels.append((index, Overlay(kind="sticker", text=hit, start_ms=start, end_ms=stop,
+                                      x=74, y=y, size=48, look="editorial")))
+        seen.add(hit)
+        last_at = start
+        if len(labels) >= 3:
+            break
+    return labels
+
+
+def _shot_supports_callout(shot: VideoItem, offset: int, label: str, footage: list[tuple[str, AssetRange]],
+                           presenter_assets: set[str] | None = None) -> bool:
+    """Use the library's evidence for this asset and time, including when a clip is played faster."""
+    if label in WORN_CALLOUTS and presenter_assets and shot.asset_id in presenter_assets:
+        return True
+    start = shot.in_ms + round((offset + 120) * shot.speed)
+    end = shot.in_ms + round(min(_len(shot) - 80, offset + 2420) * shot.speed)
+    need = min(700, max(1, (end - start) // 2))
+    for asset, filed in footage:
+        if asset != shot.asset_id or filed.quality == "bad":
+            continue
+        overlap = min(end, filed.end_ms) - max(start, filed.start_ms)
+        if overlap < need:
+            continue
+        if label in WORN_CALLOUTS:
+            if filed.shot_type in ("look_full", "look_half"):
+                return True
+        elif label in PRODUCT_CALLOUTS:
+            if filed.shot_type in ("look_full", "look_half", "hanging", "flat_lay", "detail_fabric", "detail_fit"):
+                return True
+        elif CALLOUT_PARTS.get(label, set()).intersection(filed.parts):
+            return True
+    return False
+
+
+def retail_graphics(tl: Timeline, product_name: str) -> Timeline:
+    """Style short feature labels as stickers and add a quiet product watermark."""
+    overlays = [o.model_copy(update={"kind": "sticker"}) if o.kind == "label" and o.size <= 48 else o
+                for o in tl.overlays if o.kind != "watermark"]
+    if not any(o.kind == "host" and o.look == "editorial" for o in overlays):
+        overlays.append(Overlay(kind="watermark", text=product_name, start_ms=0, end_ms=tl.duration_ms,
+                                x=54, y=94, size=34))
+    return tl.model_copy(update={"overlays": overlays})
 
 
 BOTTOMS = ("裤", "裙")

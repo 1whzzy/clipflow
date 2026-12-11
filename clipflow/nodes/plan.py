@@ -205,9 +205,9 @@ def _look_ahead(ctx: RunContext, state: RunState, quotes: list) -> None:
 # Specific words only: 「毛衣」 is not about fabric (2026-11-28: a styling line got a fabric close-up)
 CLOSEUPS = [
     (("面料", "料子", "手感", "质感", "摸起来", "摸在", "软糯", "超级软", "又软", "毛感", "绒感", "羊毛", "毛呢", "厚实", "轻薄", "克重", "垂感",
-      "亲肤"), ("detail_fabric", "detail_fit", "flat_lay")),
+      "亲肤", "白鸭绒", "鹅绒", "毛领", "狐狸毛", "兔毛"), ("detail_fabric", "detail_fit", "flat_lay")),
     (("颜色", "显白", "提亮", "肤色", "色差", "色调"), ("detail_color", "hanging", "flat_lay", "detail_fabric")),
-    (("版型", "廓形", "肩线", "领子", "翻领", "袖子", "口袋", "扣子", "纽扣", "做工", "细节", "走线", "剪裁"),
+    (("版型", "廓形", "肩线", "领子", "翻领", "袖子", "袖口", "下摆", "门襟", "口袋", "扣子", "纽扣", "磁吸", "摁扣", "拉链", "做工", "细节", "走线", "剪裁"),
      ("detail_fit", "flat_lay", "hanging")),
 ]
 INSERT_FROM_MS = 4000  # a line at least this long can cut to a close-up near its end, the voice running on
@@ -228,12 +228,12 @@ STYLING_CLOSEUPS = ("flat_lay",)  # flat-lays are often the outfit laid out: the
 # What she says → the parts a clip must show (agents/parts.PARTS). A line about the collar got whichever detail clip
 # came first in the table, the hem as likely as the collar (2026-12-04): clips are ranked by the parts they show.
 PART_WORDS = {
-    "领口": ("领子", "领口", "圆领", "V领", "v领", "翻领", "领型", "娃娃领", "高领", "船领"),
+    "领口": ("领子", "领口", "毛领", "狐狸毛", "兔毛", "圆领", "V领", "v领", "翻领", "领型", "娃娃领", "高领", "船领"),
     "袖口": ("袖口", "袖子", "喇叭袖", "泡泡袖"), "袖子": ("袖子", "袖型", "落肩"),
-    "下摆": ("下摆", "衣摆", "开叉"), "纽扣": ("扣子", "纽扣", "珍珠扣", "牛角扣", "猪皮扣", "排扣"),
-    "拉链": ("拉链", "双拉头"), "口袋": ("口袋",), "帽子": ("帽子", "连帽", "帽型"),
+    "下摆": ("下摆", "衣摆", "开叉"), "纽扣": ("扣子", "纽扣", "摁扣", "磁吸", "磁吸扣", "珍珠扣", "牛角扣", "猪皮扣", "排扣"),
+    "拉链": ("拉链", "双拉头", "门襟"), "口袋": ("口袋",), "帽子": ("帽子", "连帽", "帽型"),
     "腰头": ("腰头", "松紧腰", "腰带", "腰围"), "裤脚": ("裤脚", "裤腿", "微喇", "喇叭"),
-    "面料纹理": ("面料", "料子", "手感", "纹理", "毛感", "绒感", "质感", "纱线", "摸起来", "摸在手里"),
+    "面料纹理": ("面料", "料子", "手感", "纹理", "毛感", "绒感", "质感", "纱线", "摸起来", "摸在手里", "羽绒", "白鸭绒", "鹅绒", "充绒", "蓬松", "水珠", "防泼水"),
     "花边": ("花边", "蕾丝", "钩花"), "背面": ("背后", "后背", "背面"), "印花": ("印花", "图案", "刺绣"),
     "内里": ("内里", "磨毛", "里布"),
 }
@@ -268,6 +268,11 @@ def _find(ctx: RunContext, product: str, colors: list[str], kind: str | None, ms
 
     def library(k):
         got = ctx.library.find(product, colors, k, ms)
+        if ctx.rules.showcase_packaging:
+            recorded = getattr(getattr(ctx, "catalog", None), "model_footage", lambda _: {})
+            confirmed_models = {path for group in recorded(product).values() for path in group}
+            got = [f for f in got if f[1].shot_type not in ("look_full", "look_half", "detail_match")
+                   or f[0] in confirmed_models]
         return [f for f in got if f[1].color and _same_color(f[1].color, named)] if named else got
 
     found = library(kind)
@@ -338,12 +343,12 @@ STEPS_OUT_MS = 500
 MIN_PHRASE_MS = 400
 COLOR_WORDS = ("颜色", "色系", "色调", "这个色")
 APART_MS = 3000  # replay pictures come from moments at least this far apart
-FOOTAGE_MIX = (0.05, 0.10, 0.15)  # separately shot product footage in a video: one leans on the stream, another on it
+FOOTAGE_MIX = (0.25, 0.30, 0.35)  # separately shot product footage in a video: prioritizes voiceover-matched details first
 # 2026-12-04: the reference edits keep her on screen 94-100 % of the time (0-6 % without her); ours spent 9-31 % on
 # product close-ups (0.15-0.35 here, after the shop's older edits). Close-ups now come where she names a detail
 # (PART_WORDS ranks them), so fewer are needed
 SAME_OUTFIT_MS = 900_000  # other replay pictures come from this near: the same outfit and light
-FOOTAGE_SHARE = 0.0  # close-ups dealt in when none was seen for a while: none (the references stay on her)
+FOOTAGE_SHARE = 0.12  # light generic fallback only after long stretches without a matched detail cutaway
 SPEED_ROOM = 1.38  # a 22 fps replay picture played at 30 uses up to this much more footage
 PAIRING_WORDS = ("搭", "配")  # what to wear it with; the other styling words are about how it looks on
 
@@ -623,10 +628,22 @@ def footage_pictures(ctx: RunContext, product: str, shot, colors: list[str], nam
     own = found
     other = [f for kind in RELATED.get(shot.shot_type, ()) for f in _find(ctx, product, colors, kind, 0, named)]
     anything = _find(ctx, product, colors, None, 0, named)
+    opening_views = ([f for kind in ("look_full", "look_half", "hanging", "flat_lay")
+                      for f in _find(ctx, product, colors, kind, 0, named)]
+                     if shot.seq == 1 else [])
     out: list[ClipRef] = []
     for k, ms in enumerate(beat_lengths(shot.line or shot.caption or "", shot.duration_ms, shot.caption_cues)):
-        pools = [own, other, anything] if k % 2 == 0 or not other else [other, own, anything]
-        got = next((g for pool in pools if pool for g in [_unused(pool, ms, used)] if g), None)
+        if shot.seq == 1 and k == 0 and opening_views:
+            pools = [opening_views, own, other, anything]
+        else:
+            pools = [own, other, anything] if k % 2 == 0 or not other else [other, own, anything]
+        prev_asset = out[-1].asset_id if out else None
+        got = None
+        if prev_asset:
+            got = next((g for pool in pools if pool
+                        for g in [_unused([f for f in pool if f[0] != prev_asset], ms, used)] if g), None)
+        if got is None:
+            got = next((g for pool in pools if pool for g in [_unused(pool, ms, used)] if g), None)
         if got is None:  # every moment is on screen already: the least shown one again, never past its end
             longest = max(found or anything, key=lambda f: f[1].end_ms - f[1].start_ms, default=None)
             if longest is None:
@@ -762,6 +779,7 @@ TRY_ON_PICTURE_MS = 3000  # each picture of it: one held shot for the whole open
 TRY_ON_MIN = 1  # one moment of it worn is enough
 TRY_ON_CARRY_LEAST_MS = 400  # the try-on carried on into the line after a short hook: ends on a phrase this far in
 TRY_ON_LEAST_MS = 800  # what is left of TRY_ON_MS after the hook line: on into the next line only from this much
+TRY_ON_PICTURE_LEAST_MS = 1500  # of the replay, each picture of it worn at least (1.2 s on screen at 1.25x)
 BUSY_HANDS = ("低头", "织物", "衣物", "拿起", "举起", "手里")  # handling something else: other moments first
 
 
@@ -788,10 +806,26 @@ def try_on_opening(ctx: RunContext, req, shot, live: Speech, tags: list, taken: 
     named = named_color(shot.line or "", req.product.colors)
     color = named or worn
     pics: list[tuple[ClipRef, str]] = []
-    for kind in WORN_TYPES:
-        found = _find(ctx, req.product.name, [color] if color else req.product.colors, kind, ms, color)
-        while len(pics) < n and (got := _unused(found, ms, used)):
-            pics.append((ClipRef(asset_id=got[0], in_ms=got[1], out_ms=got[1] + ms), kind))
+    # Product and color tags alone cannot establish the identity of the person in a standalone shot.
+    if not ctx.rules.showcase_packaging:
+        for kind in WORN_TYPES:
+            found = _find(ctx, req.product.name, [color] if color else req.product.colors, kind, ms, color)
+            while len(pics) < n and (got := _unused(found, ms, used)):
+                pics.append((ClipRef(asset_id=got[0], in_ms=got[1], out_ms=got[1] + ms), kind))
+    elif live is not None:
+        pics += _presenter_opening(ctx, req.product, live, ms, n, used)
+        if not pics:
+            catalogue = getattr(ctx.catalog, "model_footage", lambda _: {})
+            model_assets = [asset for variant, assets in catalogue(req.product.name).items()
+                            if not color or _same_color(variant, color) for asset in assets]
+            pics += _catalogued_try_on(ctx.frames, model_assets, ms, n, used, "model_full")
+            if not pics and getattr(ctx.frames, "face", None):
+                # A confirmed model take may be deliberately framed at the knee for a top.
+                pics += _catalogued_try_on(ctx.frames, model_assets, ms, n, used, "model_half",
+                                          visible=lambda path, a, b: ctx.frames.face(path, a)
+                                          and ctx.frames.face(path, b - 300))
+    if len(pics) < n and live is not None:
+        pics += standing_looks(ctx, live, tags, taken, color, ms, n - len(pics))
     if len(pics) < n and live is not None:
         pics += full_length_moments(ctx, live, tags, taken, color, ms, n - len(pics))
     if len(pics) < n and live is not None:
@@ -840,6 +874,8 @@ def try_on_opening(ctx: RunContext, req, shot, live: Speech, tags: list, taken: 
         return None
     pics = pics[:n]
     shown = span if len(pics) == n else ms * len(pics)
+    if min(ms, shown - ms * (len(pics) - 1)) < TRY_ON_PICTURE_LEAST_MS:  # a flash, not a look at it: her own picture
+        return None  # (一帘竹吟, 2026-12-09: 0.77 s of her carried on into the second line)
     clip, kind = pics[-1]  # the last picture takes what the even split left over
     pics[-1] = (clip.model_copy(update={"out_ms": clip.in_ms + shown - ms * (len(pics) - 1)}), kind)
     rest = []
@@ -864,6 +900,98 @@ FULL_LOOK_MS = 360_000  # full-length moments are looked for this far either sid
 FULL_TAG_MS = 30_000  # a frame tag this near says what colour she has on there
 
 
+def _presenter_opening(ctx, product, live, ms, count, used):
+    """Use catalog-confirmed footage of this presenter, with a sharp first picture and a full standing figure."""
+    footage = getattr(ctx.catalog, "presenter_footage", None)
+    if not footage or not (assets := footage(product.name)):
+        return []
+    from ..workers.pilot import _same_color
+
+    if product.colors and not all(_same_color(product.colors[0], color) for color in product.colors):
+        return []  # a list of presenter files without a per-clip color mapping is only safe for one variant
+    match = max((p for p in ctx.rules.replay_hosts if live.asset_id.startswith(p)), key=len, default=None)
+    if match and ctx.rules.replay_hosts[match] != product.anchor:
+        return []
+    return _catalogued_try_on(ctx.frames, assets, ms, count, used, "presenter_full")
+
+
+def _catalogued_try_on(frames, assets, ms, count, used, kind, visible=None):
+    visible = visible or getattr(frames, "standing_full", None)
+    sharp = getattr(frames, "clear", None)
+    if not visible:
+        return []
+    out = []
+    for asset in assets:
+        for at in range(0, 9001, 1500):
+            end = at + ms
+            if any(a == asset and at < b and start < end for a, start, b in used):
+                continue
+            if visible(asset, at, end) and (not sharp or sharp(asset, at)):
+                out.append((ClipRef(asset_id=asset, in_ms=at, out_ms=end), kind))
+                used.append((asset, at, end))
+                break
+        if len(out) >= count:
+            break
+    return out
+
+
+SEATED = ("坐",)  # a moment of her sitting shows the coat bunched up: never the opening's look at it
+STANDING = ("走", "迈步", "站", "转身", "转圈", "正面")
+TOWARDS = ("向镜头", "朝镜头", "走来", "迈步", "正面")  # walking at the camera, facing it: the editors' try-on shot
+HANDS_FULL = ("拿着", "提着", "拎", "抱着", "举着")  # carrying something else across the picture
+AWAY = ("背对", "背影")  # her back to the camera: the piece from behind, no face (寒屿清川, 2026-12-09)
+
+
+def seated(tags: list, asset: str, at: int) -> bool:
+    """Is she sitting there, by the nearest frame tag that says what she is doing?"""
+    near = [t for t in tags if t.asset_id == asset and t.action and abs(t.at_ms - at) <= FULL_TAG_MS]
+    return bool(near) and any(w in min(near, key=lambda t: abs(t.at_ms - at)).action for w in SEATED)
+
+
+def _out_of_view(ctx: RunContext, asset: str, a: int, b: int) -> bool:
+    """Is she out of the picture (or not seen whole) somewhere in this full-length moment? The person segmenter when
+    there is one (`frames.standing`); the face and body detectors behind `absent` lose her at full length."""
+    standing, absent = (getattr(ctx.frames, k, None) for k in ("standing", "absent"))
+    whole = standing(asset, a, b) if standing else None
+    if whole is not None:
+        return not whole
+    return bool(absent and absent(asset, a, b, STEPS_OUT_MS))
+
+
+def standing_looks(ctx: RunContext, live: Speech, tags: list, taken: list, color: str | None, ms: int,
+                   want: int) -> list[tuple[ClipRef, str]]:
+    """Up to `want` moments the look step saw her standing in it head to foot (look_full, clear, the same item, the
+    colour named or worn), walking at the camera first: the editors open on her standing in the piece. 人间晚秋
+    (2026-12-08) opened on her sitting side-on, the nearest head-to-foot moment (frames.full_length), while the tags
+    had 「双手插兜向镜头走来」 two minutes on. From afar her lips can't be read, so not checked for silence."""
+    from ..workers.pilot import _same_color
+
+    clear = getattr(ctx.frames, "clear", None)
+    room = int(ms * SPEED_ROOM)
+    good = [t for t in tags if t.asset_id == live.asset_id and t.shot_type == "look_full"
+            and t.product_visible == "clear" and t.same_item == "yes" and t.action
+            and not any(w in t.action for w in SEATED + AWAY) and any(w in t.action for w in STANDING)
+            and abs(t.at_ms - live.in_ms) <= SAME_OUTFIT_MS and not _distraction(t, ctx.rules.picture_distractions)
+            and not (color and t.color and not _same_color(t.color, color))]
+    out = []
+    # facing the camera first, then her hands free (not holding up a scarf or shoes: 2026-12-09), then the nearest
+    for t in sorted(good, key=lambda t: (not any(w in t.action for w in TOWARDS),
+                                         any(w in t.action for w in BUSY_HANDS + HANDS_FULL), abs(t.at_ms - live.in_ms))):
+        if len(out) >= want:
+            break
+        x = max(0, t.at_ms - room // 2)
+        if any(x - APART_MS < y and p < x + room + APART_MS for p, y in taken):
+            continue
+        try:
+            if _out_of_view(ctx, live.asset_id, x, x + room) or (clear and not clear(live.asset_id, x)):
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        taken.append((x, x + room))
+        out.append((ClipRef(asset_id=live.asset_id, in_ms=x, out_ms=x + ms, room_ms=room - ms), "replay_full"))
+    return out
+
+
 def full_length_moments(ctx: RunContext, live: Speech, tags: list, taken: list, color: str | None, ms: int,
                         want: int) -> list[tuple[ClipRef, str]]:
     """Up to `want` pictures of her standing back in the outfit, seen head to foot (frames.full_length), nearest to
@@ -873,7 +1001,7 @@ def full_length_moments(ctx: RunContext, live: Speech, tags: list, taken: list, 
     for silence: from that far her lips can't be read."""
     from ..workers.pilot import _same_color
 
-    full, clear, absent = (getattr(ctx.frames, k, None) for k in ("full_length", "clear", "absent"))
+    full, clear = (getattr(ctx.frames, k, None) for k in ("full_length", "clear"))
     if full is None:
         return []
     try:
@@ -893,10 +1021,11 @@ def full_length_moments(ctx: RunContext, live: Speech, tags: list, taken: list, 
         if b - a < room:
             continue
         x = a + (b - a - room) // 2
-        if any(x - APART_MS < y and p < x + room + APART_MS for p, y in taken) or not wearing(x + room // 2):
+        if (any(x - APART_MS < y and p < x + room + APART_MS for p, y in taken) or not wearing(x + room // 2)
+                or seated(tags, live.asset_id, x + room // 2)):
             continue
         try:
-            if (absent and absent(live.asset_id, x, x + room, STEPS_OUT_MS)) or (clear and not clear(live.asset_id, x)):
+            if _out_of_view(ctx, live.asset_id, x, x + room) or (clear and not clear(live.asset_id, x)):
                 continue
         except Exception:  # noqa: BLE001
             continue
@@ -1167,7 +1296,11 @@ def match_assets(state: RunState, runtime: Runtime[RunContext]) -> dict:
     taken = list(windows.values())  # replay time already on screen (or rejected): never reused as B-roll
     # up to two thirds of the shots (half looked thin: "more footage of the product", 2026-11-28 review)
     closeups_left = (len(plan.shots) * 2 + 2) // 3 if req.options.closeups else 0
-    budget_ms = footage_budget(req.run_id, plan) if ctx.limits.phrases and req.options.closeups else None
+    budget_ms = None
+    if ctx.limits.phrases and req.options.closeups:
+        # Leave room for verified details without letting a new task ID change which words get cutaways.
+        budget_ms = (max(FOOTAGE_MIX) * plan.total_ms if ctx.rules.showcase_packaging
+                     else footage_budget(req.run_id, plan))
     inserts: list = []  # (asset, start, end) of close-up footage on screen or reserved: no insert repeats it
     footage_used: list = []  # material mode: (asset, start, end) of footage on screen
     try_on_left = TRY_ON_MS if ctx.limits.try_on_opening else 0  # the opening's montage of the product worn
@@ -1437,14 +1570,15 @@ def auto_review(state: RunState, runtime: Runtime[RunContext]) -> dict:
     # best one seen, not simply the last one.
     score = _score(review)
     best = state.get("best_plan")
-    if best is None or score < tuple(best["score"]):
+    if best is None or score < (0,) * (len(score) - len(best["score"])) + tuple(best["score"]):  # older 2-part
         best = {"plan": state["plan"], "review": review_id, "score": list(score)}
         out["best_plan"] = best
     if review.verdict == "revise":
         out["review_round"] = state.get("review_round", 0) + 1
         reworkable = [f for f in review.findings if f.severity == "fix" and not already_tried(f, state)]
-        if not reworkable:  # only problems select_quotes already worked on: to the human (routing)
-            out["flags"] = flags + [f"review_unresolved:plan_v{plan.version}"]
+        if not reworkable:  # only problems select_quotes already worked on: the best version to the human
+            out["flags"] = flags + [f"review_unresolved:plan_v{ctx.store.get(best['plan'], Plan).version}"]
+            out["plan"], out["review"] = best["plan"], best["review"]
         elif out["review_round"] > ctx.limits.review_rounds:  # reworks used up: hand over the best version
             # (a discarded later version was never shown to anyone, so no decision can refer to it)
             out["flags"] = flags + [f"review_unresolved:plan_v{ctx.store.get(best['plan'], Plan).version}"]
@@ -1452,10 +1586,12 @@ def auto_review(state: RunState, runtime: Runtime[RunContext]) -> dict:
     return out
 
 
-def _score(review: Review) -> tuple[int, int]:
-    """Lower is better: must-fix problems first, then other problems to fix."""
+def _score(review: Review) -> tuple[int, int, int]:
+    """Lower is better: a version too short to be a video loses to any full-length one, then must-fix problems,
+    then other problems to fix. (平川漫叙, 2026-12-09: a 9 s rework with one problem, too short, beat the 40 s
+    first version with three, and was handed over.)"""
     fixes = [f for f in review.findings if f.severity in ("block", "fix")]
-    return (sum(f.rule_id in MUST_FIX for f in fixes), len(fixes))
+    return (sum(f.rule_id == "rule.too_short" for f in fixes), sum(f.rule_id in MUST_FIX for f in fixes), len(fixes))
 
 
 def cut_points(clauses: dict, line_ids: list[int], rules, quietest=None, asset_id: str = "") -> tuple[int, int]:

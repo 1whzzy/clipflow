@@ -62,10 +62,12 @@ graph TD;
 	slice_front\3a__start__ -.-> slice_front\3atranscribe;
 	slice_front\3alocate_product -.-> slice_front\3a__end__;
 	slice_front\3alocate_product -.-> slice_front\3arefine_words;
-	slice_front\3alook --> slice_front\3aselect_quotes;
+	slice_front\3alook -.-> slice_front\3aselect_quotes;
+	slice_front\3alook -.-> slice_front\3atranscribe;
 	slice_front\3arefine_words --> slice_front\3alook;
+	slice_front\3aselect_quotes -.-> slice_front\3a__end__;
+	slice_front\3aselect_quotes -.-> slice_front\3atranscribe;
 	slice_front\3atranscribe --> slice_front\3alocate_product;
-	slice_front\3aselect_quotes --> slice_front\3a__end__;
 	slice_front\3alocate_product -.-> slice_front\3alocate_product;
 	end
 	classDef default fill:#f2f0ff,line-height:1.2

@@ -43,6 +43,11 @@ def load_wav(path):
 
 
 PROMPT = "以下是直播带货的普通话内容，请使用简体中文。"
+HOTWORDS = (
+    "羽绒服 白鸭绒 鹅绒 充绒量 狐狸毛 兔毛 门襟 大身 同色系 定染 "
+    "拉链 双拉头 磁吸扣 摁扣 防风 下摆 版型 显瘦 显高 卡码 正码 "
+    "小码 往小拍 拖地裤 针织衫 三角区 尴尬线 泡芙 微喇 干洗店 氛围感"
+)
 
 
 def is_prompt_echo(text):
@@ -62,7 +67,7 @@ def rows_of(engine, extra, audio, start, language, words):
     uses passed in: inside the loop it closed over that window's audio and start (architect's review F-09)."""
     out = []
     segments, info = engine.transcribe(audio, language=language, vad_filter=True, beam_size=5,
-                                       word_timestamps=words, **extra)
+                                       word_timestamps=words, hotwords=HOTWORDS, **extra)
     for seg in segments:
         text = seg.text.strip()
         if is_prompt_echo(text):  # Whisper repeating its prompt over music or silence

@@ -352,21 +352,41 @@ def placed(im, seq, at_ms: float, start_ms: int, end_ms: int):
     return stamp(im, pieces[min(i, len(pieces) - 1)], corner, max(0.05, grow), min(1.0, x * 3, (end_ms - at_ms) / 120))
 
 
-def frame_effect(im, box, t: float):
-    """The published "zoom frame": the picture itself blurred, and one part of it sharp inside a thin white frame."""
+DETAIL_FRAME_VERSION = 3
+
+
+def frame_effect(im, box, t: float, remaining: float, style: str):
+    """Keep the detail sharp while the surroundings soften and its outline fades in."""
     import cv2
 
     h, w = im.shape[:2]
     cx, cy, bw, bh = box
     x0, x1 = max(8, round((cx - bw / 2) * w)), min(w - 8, round((cx + bw / 2) * w))
     y0, y1 = max(8, round((cy - bh / 2) * h)), min(h - 8, round((cy + bh / 2) * h))
+    on = min(1.0, max(0.0, t / 0.17), max(0.0, remaining / 0.11))
+    if on == 0 or min(x1 - x0, y1 - y0) < 24:
+        return im
     small = cv2.resize(im, (w // 4, h // 4), interpolation=cv2.INTER_AREA)
-    back = cv2.resize(cv2.GaussianBlur(small, (0, 0), 9), (w, h))
-    on = min(1.0, max(0.0, t / 0.18))
-    out = cv2.addWeighted(back, on, im, 1 - on, 0)
+    spotlight = style == "spotlight"
+    back = cv2.resize(cv2.GaussianBlur(small, (0, 0), 9 if spotlight else 4.5), (w, h))
+    strength = on * (0.92 if spotlight else 0.58)
+    out = cv2.addWeighted(back, strength, im, 1 - strength, 0)
     out[y0:y1, x0:x1] = im[y0:y1, x0:x1]
-    cv2.rectangle(out, (x0, y0), (x1, y1), (255, 255, 255), 3, cv2.LINE_AA)
-    mx, my = (x0 + x1) // 2, (y0 + y1) // 2
-    for p in ((mx, y0), (mx, y1), (x0, my), (x1, my)):
-        cv2.circle(out, p, 13, (255, 255, 255), -1, cv2.LINE_AA)
+    if spotlight:
+        marks = out.copy()
+        cv2.rectangle(marks, (x0, y0), (x1, y1), (252, 252, 252), 3, cv2.LINE_AA)
+        mx, my = (x0 + x1) // 2, (y0 + y1) // 2
+        for point in ((mx, y0), (mx, y1), (x0, my), (x1, my)):
+            cv2.circle(marks, point, 8, (252, 252, 252), -1, cv2.LINE_AA)
+        return cv2.addWeighted(marks, on, out, 1 - on, 0, dst=out)
+    length = min(52, round(min(x1 - x0, y1 - y0) * 0.17))
+    corners = [
+        np.array([(x + dx * length, y), (x, y), (x, y + dy * length)], dtype=np.int32)
+        for x, dx in ((x0, 1), (x1, -1)) for y, dy in ((y0, 1), (y1, -1))
+    ]
+    # Paint on a copy so the corner marks fade in with the effect, without altering the source buffer.
+    marks = out.copy()
+    cv2.polylines(marks, corners, False, (55, 50, 48), 6, cv2.LINE_AA)
+    cv2.polylines(marks, corners, False, (229, 245, 255), 3, cv2.LINE_AA)
+    cv2.addWeighted(marks, on * 0.92, out, 1 - on * 0.92, 0, dst=out)
     return out

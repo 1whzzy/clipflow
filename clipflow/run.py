@@ -105,7 +105,7 @@ def request_from_job(path: str) -> dict:
         script=job.get("script"),  # material mode: {text, status: final|draft}
         options={"target_ms": (lo * 1000, hi * 1000), "hook_keywords": req.get("hook_keywords", []),
                  "must_mention": req.get("must_mention", []), "hook_style": req.get("hook_style", "any"),
-                 "focus": req.get("focus", []), "cta": req.get("cta", ""),
+                 "focus": req.get("focus", []), "cta": req.get("cta", ""), "voice": req.get("voice"),
                  "confirm_plan": req.get("confirm_plan", True)},
     ).model_dump(mode="json")
 

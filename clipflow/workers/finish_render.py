@@ -6,6 +6,7 @@
   cross-fades;
 - text: white with a thin dark edge and a soft shadow, never a box.
 """
+import re
 import subprocess
 
 import numpy as np
@@ -163,13 +164,14 @@ def frames(item, path, ffmpeg: str, ffprobe: str, n: int, w: int, h: int, fps: i
     it.close()
 
 
-def level(sample) -> np.ndarray:
+def level(sample, *, lift_only: bool = False) -> np.ndarray:
     """A look-up table that brings a live picture to a common brightness; mild, so she keeps her colours."""
     import cv2
 
     h, w = sample.shape[:2]
     g = float(cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)[int(.15 * h):int(.95 * h), int(.1 * w):int(.9 * w)].mean())
-    gamma = float(np.clip(np.log(122 / 255) / np.log(min(250.0, max(60.0, g)) / 255), 0.75, 1.12))
+    target, min_gamma, max_gamma = (135, 0.89, 1.0) if lift_only else (122, 0.75, 1.12)
+    gamma = float(np.clip(np.log(target / 255) / np.log(min(250.0, max(60.0, g)) / 255), min_gamma, max_gamma))
     return np.clip(255 * (np.arange(256) / 255.0) ** gamma, 0, 255).astype(np.uint8)
 
 
@@ -193,8 +195,8 @@ def finished_frames(item, path, ffmpeg, ffprobe, n, w, h, fps):
     for k, im in enumerate(frames(item, path, ffmpeg, ffprobe, n, w, h, fps)):
         if im is None:
             raise RuntimeError(f"no frames in {path} at {item.in_ms} ms")
-        if item.live:
-            table = level(im) if table is None else table
+        if item.live or item.lift_shadows:
+            table = level(im, lift_only=not item.live) if table is None else table
             im = cv2.LUT(im, table, dst=lut)
         cv2.GaussianBlur(im, (0, 0), 1.6 if item.live else 1.2, dst=blur)
         im = cv2.addWeighted(im, 1.18, blur, -0.18, 0, dst=sharp)
@@ -203,7 +205,14 @@ def finished_frames(item, path, ffmpeg, ffprobe, n, w, h, fps):
         if item.punch and k / fps < 0.16:
             z *= 1 + 0.10 * (1 - ease(k / fps / 0.16))
         im = zoom(im, z, *item.focus, out=zoomed)
-        yield frame_effect(im, item.frame, k / fps) if item.frame else im
+        ms = k * 1000 / fps
+        window = next((w for w in item.focus_windows if w.start_ms <= ms < w.end_ms), None)
+        if window:
+            yield frame_effect(im, window.box, (ms - window.start_ms) / 1000, (window.end_ms - ms) / 1000, "spotlight")
+        elif item.frame:
+            yield frame_effect(im, item.frame, k / fps, (n - 1 - k) / fps, item.frame_style)
+        else:
+            yield im
 
 
 # ---- voice ----------------------------------------------------------------------------------------
@@ -403,6 +412,7 @@ LOOK["label"] = LOOK["number"]
 
 HOST_FONT = "KaiTi"  # brush script, as the editors' tag (a plain bold sans read stiff, 2026-12-03); ships with Windows
 HOST_BANDS = ("&HA466F5&", "&HC99AFA&", "&HF0E2FE&")  # #F566A4 → #FA9AC9 → #FEE2F0 top to bottom (BGR): pink into white
+EDITORIAL_INK = r"\1c&HE7F4FF&\3c&H352D26&"
 
 
 def _circle(r: int) -> str:
@@ -416,6 +426,12 @@ def host_lines(o, ts) -> list[str]:
     clipped bands of the same text), a white edge with a soft glow, and a round badge with a pink check before it."""
     name, _, numbers = o.text.partition("\n")
     a, b = ts(o.start_ms), ts(o.end_ms)
+    if o.look == "editorial":
+        name_style = rf"\an7\pos({o.x},{o.y})\fnSimSun\fs{o.size}\bord2\shad0\fad(240,0)"
+        number_style = (rf"\an7\pos({o.x},{o.y + o.size + 10})\fnTimes New Roman\i1"
+                        rf"\fs{round(o.size * 0.66)}\fsp3\bord1.5\shad0\fad(240,0)")
+        return [rf"Dialogue: 7,{a},{b},D,,0,0,0,,{{{style}{EDITORIAL_INK}\3a&H55&}}{_safe(text)}"
+                for text, style in ((name, name_style), (numbers, number_style)) if text]
     out = []
     for text, y, size in ((name, o.y, o.size), (numbers, o.y + int(o.size * 1.1), int(o.size * 0.9))):
         base = rf"\an9\pos({o.x},{y})\fn{HOST_FONT}\fs{size}\b1\fad(300,0)"
@@ -496,6 +512,27 @@ def mascot_overlay(timeline, total_s: float) -> str | None:
             f"y='{o.y - o.size}+5*sin(2*PI*t*1.6)':eval=frame:format=auto")
 
 
+PRODUCT_SPEC = re.compile(
+    r"充[绒容]量|克重|尺码|码数|号型|面料|材质|填充[物料]?|含绒量|绒子含量|"
+    r"(?:[白灰]?[鸭鹅][绒茸]|[狐狸兔貉羊水貂]+毛|羊绒|涤纶|聚酯纤维|锦纶|氨纶|纯棉|桑蚕丝)|"
+    r"到手价|直播价|券后|原价|售价|价格|[¥￥]|"
+    r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+)\s*(?:克|斤|元|块钱|码|厘米|cm)|"
+    r"\d+(?:\.\d+)?\s*(?:%|％)|(?<![A-Za-z])(?:XS|S|M|L|X{1,4}L)\s*[码号]",
+    re.IGNORECASE,
+)
+
+
+def display_caption(text: str, hide_specs: bool) -> str:
+    """Keep visual descriptions while leaving exact specs in the audio."""
+    text = text.strip("，,。 ")
+    if not hide_specs:
+        return text
+    text = re.sub(r"(?:狐狸|兔|貉|羊|水貂)毛(?=领)", "毛", text)
+    if PRODUCT_SPEC.search(text):
+        return ""
+    return text
+
+
 def ass(timeline, font: str = "Microsoft YaHei") -> str:
     lines = []
 
@@ -503,18 +540,60 @@ def ass(timeline, font: str = "Microsoft YaHei") -> str:
         lines.append(f"Dialogue: {layer},{_ts(a)},{_ts(b)},D,,0,0,0,,{{{tags}}}{_safe(text)}")
 
     for c in timeline.captions:
-        text = c.text.strip("，,。 ")
+        text = display_caption(c.text, timeline.hide_product_specs)
+        if not text:
+            continue
         size = min(66, 960 // max(1, len(said(text))))
         pos = rf"\an5\pos(540,{1462 if c.position == 'bottom' else 330})\fs{size}\fad(90,60)"
         # a soft shadow underneath, then white text with a thin dark edge: it reads on white trousers too
         put(2, c.start_ms, c.end_ms, rf"{pos}\bord7\blur9\shad0\1a&HFF&\3c&H000000&\3a&H70&", text)
         put(3, c.start_ms, c.end_ms, rf"{pos}\bord3\blur0.8\shad0\1c&HFFFFFF&\3c{EDGE}", text)
     for o in timeline.overlays:
+        if timeline.hide_product_specs and o.kind != "host" and (
+            o.kind == "number" or PRODUCT_SPEC.search(o.text)
+        ):
+            continue
         if o.kind == "progress":  # drawn by the renderer (mascot_overlay)
             continue
         if o.kind == "host":  # 「大骨架科科」 over 「168/110」 in the top corner, as the shop's editors set it
             for line in host_lines(o, _ts):
                 lines.append(line)
+            continue
+        if o.kind == "watermark":
+            put(4, o.start_ms, o.end_ms,
+                rf"\an7\pos({o.x},{o.y})\fs{o.size}\fsp4\1a&H70&\bord1\3a&H90&\shad0", o.text)
+            continue
+        if o.kind == "swatch":
+            if re.fullmatch(r"#[0-9A-Fa-f]{6}", o.accent):
+                red, green, blue = o.accent[1:3], o.accent[3:5], o.accent[5:7]
+                radius = o.size // 2
+                put(6, o.start_ms, o.end_ms,
+                    rf"\an7\pos({o.x - radius},{o.y - radius})\p1\1c&H{blue}{green}{red}&"
+                    r"\3c&HF5F5F5&\bord3\shad1\fad(160,170)", _circle(radius))
+                put(7, o.start_ms, o.end_ms,
+                    rf"\an8\pos({o.x},{o.y + radius + 16})\fnSimSun\fs38\bord2\shad1"
+                    rf"\fad(160,170){EDITORIAL_INK}", o.text)
+            continue
+        if o.kind == "sticker":
+            if o.look == "editorial":
+                a, b, x, y = o.start_ms, o.end_ms, o.x, o.y
+                put(8, a, b, rf"\an7\move({x},{y + 9},{x},{y},0,180)\fad(150,170)\fs{o.size}\fsp4"
+                    rf"\bord2\shad1{EDITORIAL_INK}\3a&H55&", o.text)
+                put(8, a, b, rf"\an7\pos({x},{y + o.size + 15})\fad(150,170)\bord0\shad0\p1"
+                    rf"\fscx0\t(30,300,\fscx100){EDITORIAL_INK}", "m 0 0 l 123 0 123 3 0 3")
+                put(8, a, b, rf"\an7\pos({x},{y - 26})\fad(150,170)\bord0\shad0\p1{EDITORIAL_INK}",
+                    "m 8 0 l 10 6 16 8 10 10 8 16 6 10 0 8 6 6")
+                continue
+            width, height, radius = o.size * len(o.text) + 44, o.size + 26, 17
+            x, y = o.x - width // 2, o.y - height // 2
+            shape = (f"m {radius} 0 l {width-radius} 0 b {width} 0 {width} 0 {width} {radius} "
+                     f"l {width} {height-radius} b {width} {height} {width} {height} {width-radius} {height} "
+                     f"l {radius} {height} b 0 {height} 0 {height} 0 {height-radius} "
+                     f"l 0 {radius} b 0 0 0 0 {radius} 0")
+            put(5, o.start_ms, o.end_ms,
+                rf"\an7\pos({x},{y})\p1\bord0\shad0\1c&HEDDFCE&\1a&H16&\fad(120,150)", shape)
+            put(6, o.start_ms, o.end_ms,
+                rf"\an5\pos({o.x},{o.y})\fs{o.size}\1c&H44362E&\bord0\shad0\fad(120,150)", o.text)
             continue
         if o.kind == "title":
             text = o.text
@@ -533,6 +612,8 @@ def ass(timeline, font: str = "Microsoft YaHei") -> str:
     if card := timeline.end_card:
         y = 700
         for n, text in enumerate(card.lines):
+            if timeline.hide_product_specs and PRODUCT_SPEC.search(text):
+                continue
             put(6, card.start_ms, card.end_ms, rf"\an5\pos(540,{y})\fs{68 if n else 110}\bord4\shad2\3c&H3A4A42&\fad(200,0)", text)
             y += 110 if n else 160
     return ("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 2\n"

@@ -83,7 +83,7 @@ rules:
   fade_out_ms: 500
   undercuts: [起球, 怎么可能不, 有点太小, 有点紧, 有点小了, 有点透, 会起球, 不太显瘦, 有点短, 有点长了, 有点闷]
   # ASR mishearings fixed in the captions (the anchor's audio is not touched).
-  caption_fixes: {三角曲: 三角区, 尴尬先: 尴尬线, 魔腿: 模特腿}
+  caption_fixes: {三角曲: 三角区, 尴尬先: 尴尬线, 魔腿: 模特腿, 大神: 大身, 铜色系: 同色系, 白亚绒: 白鸭绒, 白二绒: 白鸭绒, 门筋: 门襟, 称容量: 充绒量, 充容量: 充绒量, 泡肤: 泡芙, 脱离裤: 拖地裤, 卡马: 卡码, 小马: 小码, 王小派: 往小拍, 干洗垫: 干洗店}
   picture_distractions: [吃, 进食, 筷子, 喝水, 喝饮料, 玩手机, 看手机, 打哈欠, 化妆, 补妆]
   list_markers: [这是第一点, 这是第二点, 这是第三点, 第二点就是, 第三点就是, 第一个就是, 第二个就是]
   caption_cue_chars: 12    # one phrase at a time (the approved edit: 2-11 characters); longer lines are split
@@ -91,8 +91,11 @@ rules:
   # Populate these maps in the local configuration to enable host tags.
   hosts: {}
   replay_hosts: {}
-
-  progress_mascot: true    # a small daisy walks along the bottom edge as the video plays
+  showcase_packaging: true  # readable host tag, timed callouts and subtle pushes on product details
+  lift_product_footage: true # mildly lift shadows in product cutaways and try-on footage
+  retail_graphics: true     # the host tag doubles as the watermark when available
+  progress_mascot: false
+  hide_product_specs: true # keep the audio, omit prices, size and material claims from screen text
 
 # The bar every video must reach before it can be approved: the edit approved on 2026-11-30
 # (pilot/edits/人间晚秋: 22 pictures in 32.6 s, longest 2.7 s), with a little room.

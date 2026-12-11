@@ -9,12 +9,16 @@ from ..contracts import (
     AudioItem, Caption, Decision, Delivery, EndCard, FrameTags, Plan, Product, QCCheck, QCReport, RenderResult, RunRequest,
     Timeline, Transcript, VideoItem,
 )
-from ..finish import bar_problems, cue_times, cues_from_words, faster, finish, said
+from ..contracts.timeline import Overlay
+from ..finish import (
+    _held, bar_problems, breathe_voice, cue_times, cues_from_words, editorial_focus, faster, finish, retail_graphics,
+    said, showcase_packaging,
+)
 from ..graph.context import RunContext
 from ..graph.state import RunState
 from ._human import ask, blocking_issues, waivable_findings
 from ._util import load, request
-from .plan import apply_edits
+from .plan import _presenter_opening, apply_edits, named_color, wanted_parts
 
 END_CARD_MS = 3000  # how long the end card is on screen: over the last shot, while the anchor still speaks
 END_HOLD_MS = 800  # then a short still at the very end (a 3 s silent freeze made viewers swipe away)
@@ -161,17 +165,447 @@ def build_timeline(state: RunState, runtime: Runtime[RunContext]) -> dict:
     if ctx.rules.finish:  # the house style: the same for every product
         position = finished_caption_position(req.product.category)
         tl = tl.model_copy(update={"captions": [c.model_copy(update={"position": position}) for c in tl.captions]})
-        tl = finish(tl, on_screen_host(ctx, req.product, plan), _pauses(ctx), getattr(ctx.frames, "face", None),
+        product = on_screen_host(ctx, req.product, plan)
+        find_details = _detail_finder(ctx, req.product)
+        tags = load(ctx, state, "frame_tags", FrameTags).tags if state.get("frame_tags") else []
+        tl = finish(tl, product, _pauses(ctx), getattr(ctx.frames, "face", None),
                     title=plan.title, accent=plan.title_accent, look=plan.title_look,
-                    chars=_characters(plan), details=_detail_finder(ctx, req.product),
+                    chars=_characters(plan), details=None if ctx.rules.showcase_packaging else find_details,
                     hosts=ctx.rules.hosts, mascot=ctx.rules.progress_mascot)
         if plan.mode == "slice":
             tl = faster(tl, fitted_tempo(ctx, req, tl))
             if ctx.limits.sticker:
                 tl = with_sticker(ctx, tl)
-            if state.get("frame_tags"):  # the cover is cut from the opening picture too (workers/pilot.cover)
-                tl = opening_shows_it(tl, load(ctx, state, "frame_tags", FrameTags).tags, _sharp(ctx))
+            if tags:
+                tl = opening_shows_it(tl, tags, _sharp(ctx))
+        if ctx.rules.showcase_packaging:
+            footage = ctx.library.find(product.name, product.colors, None, 0)
+            presenter_assets = set(getattr(ctx.catalog, "presenter_footage", lambda _: [])(product.name))
+            if plan.mode == "slice":
+                tl = _align_cutaways(tl, footage, find_details)
+                if find_details:
+                    tl = _add_hardware_insert(tl, footage, find_details)
+                tl = _presenter_ending(ctx, tl, product)
+                tl = _break_long_live(ctx, tl, product, footage, find_details)
+            elif plan.mode == "material":
+                tl = breathe_voice(tl)
+            if find_details:
+                tl = editorial_focus(tl, find_details)
+            tl = showcase_packaging(tl, product, ctx.rules.hosts, title=plan.title if ctx.limits.hook_title else "",
+                                    footage=footage, presenter_assets=presenter_assets)
+            if find_details:
+                swatches = _verified_swatches(ctx, tl, product, tags, footage, find_details,
+                                              allow_mid=(plan.mode == "material"))
+                if swatches:
+                    tl = tl.model_copy(update={"overlays": [*tl.overlays, *swatches]})
+        if ctx.rules.retail_graphics:
+            tl = retail_graphics(tl, product.name)
+        if ctx.rules.lift_product_footage:
+            live_assets = {item.asset_id for item in tl.audio if item.kind == "live"}
+            tl = tl.model_copy(update={"video": [
+                item.model_copy(update={"lift_shadows": True})
+                if not item.live and item.asset_id not in live_assets else item for item in tl.video
+            ]})
+    if ctx.rules.hide_product_specs:
+        tl = tl.model_copy(update={"hide_product_specs": True})
     return {"timeline": ctx.store.put("timeline", tl)}
+
+
+def _align_cutaways(tl: Timeline, footage, find) -> Timeline:
+    """A cutaway must show what is actually being said at its own time. Otherwise keep the synced replay."""
+    live = [a for a in tl.audio if a.kind == "live"]
+    replay_ids = {a.asset_id for a in live}
+    video = list(tl.video)
+    used = set()
+    for index, shot in enumerate(video):
+        if shot.asset_id in replay_ids or shot.montage:
+            continue
+        length = shot.out_ms - shot.in_ms
+        end = shot.at_ms + length
+        cues = [c for c in tl.captions if c.start_ms < end and shot.at_ms < c.end_ms]
+        if not cues:
+            continue
+        words = " ".join(c.text for c in cues)
+        styling = any(word in words for word in ("靴子", "鞋子", "搭配", "配裤", "搭裤"))
+        parts = wanted_parts(words.replace("羽绒服", "外套"))
+        structural = ("拉链", "纽扣", "袖口", "下摆", "领口", "口袋", "帽子")
+        part = next((p for p in structural if p in parts), None)
+        candidate = None
+        # When she demonstrates an edge of the garment, keep the moving live demonstration for the spotlight.
+        if part and part not in ("下摆", "袖口") and not styling and find:
+            candidate = _verified_cutaway(shot, [f for f in footage if f[0] not in used], part, words, find)
+        if candidate:
+            video[index] = candidate
+        elif part or styling or not parts or shot.asset_id in used:
+            # Use the corresponding audio item's original source time, including the playback tempo.
+            anchor = next((a for a in live if a.at_ms - 100 <= shot.at_ms
+                           and end <= a.at_ms + (a.out_ms - a.in_ms) / tl.tempo + 100), None)
+            if anchor:
+                start = max(0, anchor.in_ms + round((shot.at_ms - anchor.at_ms) * tl.tempo))
+                video[index] = shot.model_copy(update={"asset_id": anchor.asset_id, "in_ms": start,
+                    "out_ms": start + length, "live": True, "speed": tl.tempo, "lift_shadows": False,
+                    "room_ms": 0, "smooth": "none", "focus": (0.5, 0.5), "zoom": (1.0, 1.0)})
+        if video[index].asset_id not in replay_ids:
+            used.add(video[index].asset_id)
+    return tl.model_copy(update={"video": video})
+
+
+def _presenter_ending(ctx, tl: Timeline, product: Product) -> Timeline:
+    """End a general wrap-up on a different, sharp full-length view when verified footage exists."""
+    last = tl.video[-1]
+    if not last.live or not (tl.video[0].montage and not tl.video[0].live):
+        return tl
+    end = last.at_ms + last.out_ms - last.in_ms
+    starts = [
+        c.start_ms for c in tl.captions
+        if last.at_ms + 900 <= c.start_ms and 1900 <= end - c.start_ms <= 3100
+        and not wanted_parts(c.text) & {"袖口", "下摆", "拉链", "纽扣", "口袋", "领口"}
+    ]
+    if not starts:
+        return tl
+    start = min(starts, key=lambda at: abs(end - at - 2500))
+    if any(wanted_parts(c.text) & {"袖口", "下摆", "拉链", "纽扣", "口袋", "领口"}
+           for c in tl.captions if c.start_ms >= start):
+        return tl
+    live = next((a for a in reversed(tl.audio) if a.kind == "live"), None)
+    if not live:
+        return tl
+    used = [(v.asset_id, max(0, v.in_ms - 1000), v.in_ms + round((v.out_ms - v.in_ms) * v.speed) + 1000)
+            for v in tl.video if not v.live]
+    found = _presenter_opening(ctx, product, live, end - start, 1, used)
+    if not found:
+        return tl
+    clip, _ = found[0]
+    shorter = last.model_copy(update={"out_ms": last.in_ms + start - last.at_ms})
+    ending = last.model_copy(update={"asset_id": clip.asset_id, "in_ms": clip.in_ms, "out_ms": clip.out_ms,
+        "at_ms": start, "speed": 1.0, "live": False, "room_ms": 0, "smooth": "none",
+        "zoom": (1.03, 1.03), "focus": (0.5, 0.6), "frame": None, "focus_windows": [], "punch": False})
+    return tl.model_copy(update={"video": [*tl.video[:-1], shorter, ending]})
+
+
+def _verified_cutaway(shot, footage, part, words, find, *, corner_frame: bool = False):
+    length = shot.out_ms - shot.in_ms
+    options = _detail_insert_options(shot, footage, part)
+    asks = [(offered.asset_id, offered.in_ms + round(length * offered.speed * f), part, words)
+            for offered in options for f in (0.24, 0.76)]
+    if not asks:
+        return None
+    boxes = find(asks)
+    # A moving detail is fine in an insert. Fixed spotlights have their own stability check.
+    for n, offered in enumerate(options):
+        pair = boxes[2 * n:2 * n + 2]
+        if not all(_legible_detail(box) for box in pair):
+            continue
+        if corner_frame and part in ("拉链", "纽扣", "扣子", "门襟"):
+            held = _held(pair[0], pair[1])
+            if held is None and pair[0] and pair[1]:
+                # Hands moving slightly on a zipper/button close-up: union the two legible boxes if reasonably close.
+                cx0, cy0 = (pair[0][0] + pair[0][2]) / 2, (pair[0][1] + pair[0][3]) / 2
+                cx1, cy1 = (pair[1][0] + pair[1][2]) / 2, (pair[1][1] + pair[1][3]) / 2
+                if abs(cx0 - cx1) <= 0.25 and abs(cy0 - cy1) <= 0.25:
+                    held = (min(pair[0][0], pair[1][0]), min(pair[0][1], pair[1][1]),
+                            max(pair[0][2], pair[1][2]), max(pair[0][3], pair[1][3]))
+            if held:
+                w, h = held[2] - held[0], held[3] - held[1]
+                if 0.12 <= w <= 0.78 and 0.08 <= h <= 0.50:
+                    frame = (round((held[0] + held[2]) / 2, 3), round((held[1] + held[3]) / 2, 3),
+                             round(min(w + 0.04, 0.80), 3), round(min(h + 0.04, 0.52), 3))
+                    return offered.model_copy(update={"frame": frame, "frame_style": "corners"})
+        return offered
+    return None
+
+
+def _add_hardware_insert(tl: Timeline, footage, find) -> Timeline:
+    """Show a confirmed fastening close-up on its spoken phrase, preserving the surrounding replay."""
+    for part in ("磁吸扣", "拉链"):
+        tl = _insert_hardware(tl, footage, find, part)
+    return tl
+
+
+def _insert_hardware(tl: Timeline, footage, find, part: str) -> Timeline:
+    in_use = {picture.asset_id for picture in tl.video if not picture.live}
+    footage = [row for row in footage if row[0] not in in_use]
+    for i, picture in enumerate(tl.video[1:-1], 1):
+        if not picture.live or picture.frame or picture.focus_windows:
+            continue
+        end = picture.at_ms + picture.out_ms - picture.in_ms
+        for c in tl.captions:
+            if not picture.at_ms <= c.start_ms < c.end_ms <= end:
+                continue
+            if part not in c.text and not (part == "磁吸扣" and "扣" in c.text and "吸" in c.text):
+                continue
+            start = picture.at_ms if c.start_ms - picture.at_ms < 450 else c.start_ms
+            stop = c.end_ms
+            later = next((x for x in tl.captions
+                          if part == "磁吸扣" and stop <= x.start_ms <= stop + 100 and "吸" in x.text), None)
+            if later and later.end_ms <= min(start + 2400, end):
+                stop = later.end_ms
+            if stop - start < 1250 or 0 < start - picture.at_ms < 900 or 0 < end - stop < 900:
+                continue
+
+            def piece(a, b):
+                begin = picture.in_ms + round((a - picture.at_ms) * picture.speed)
+                return picture.model_copy(update={"at_ms": a, "in_ms": begin, "out_ms": begin + b - a})
+
+            chosen = _verified_cutaway(piece(start, stop), footage, part, c.text, find,
+                                       corner_frame=(part == "拉链"))
+            if not chosen:
+                continue
+            chosen = chosen.model_copy(update={"live": False, "lift_shadows": True, "punch": False})
+            replacement = ([piece(picture.at_ms, start)] if start > picture.at_ms else []) + [chosen]
+            if stop < end:
+                replacement.append(piece(stop, end))
+            return tl.model_copy(update={"video": [*tl.video[:i], *replacement, *tl.video[i + 1:]]})
+    return tl
+
+
+def _break_long_live(ctx: RunContext, tl: Timeline, product: Product, footage, find) -> Timeline:
+    """Break long unbroken live-talking stretches (>= 4.2 s) with phrase-aligned product or presenter B-roll."""
+    live_audio = next((a for a in tl.audio if a.kind == "live"), None)
+    if not live_audio or len(tl.video) < 2:
+        return tl
+    total_ms = sum(v.out_ms - v.in_ms for v in tl.video) or 1
+    min_live_ms = round(total_ms * max(ctx.rules.bar.min_anchor_share + 0.07, 0.42))
+    inserted = 0
+    while inserted < 2:
+        live_ms = sum(v.out_ms - v.in_ms for v in tl.video if v.live)
+        if live_ms - 1800 < min_live_ms:
+            break
+        # Find contiguous live runs after the opening shot.
+        runs: list[list[int]] = []
+        for idx in range(1, len(tl.video)):
+            if tl.video[idx].live and not tl.video[idx].frame and not tl.video[idx].focus_windows:
+                if runs and runs[-1][-1] == idx - 1:
+                    runs[-1].append(idx)
+                else:
+                    runs.append([idx])
+        best_run = None
+        for run in runs:
+            run_start = tl.video[run[0]].at_ms
+            last_v = tl.video[run[-1]]
+            run_end = last_v.at_ms + last_v.out_ms - last_v.in_ms
+            if run_end - run_start >= 4200:
+                best_run = (run, run_start, run_end)
+                break
+        if not best_run:
+            break
+        run, run_start, run_end = best_run
+        mid_target = (run_start + run_end) // 2
+        # Pick a phrase-aligned window (1.8-2.8 s) inside one live item of this run, away from 下摆/袖口 demos.
+        candidates = []
+        for idx in run:
+            v = tl.video[idx]
+            v_end = v.at_ms + v.out_ms - v.in_ms
+            cues = [c for c in tl.captions if v.at_ms <= c.start_ms and c.end_ms <= v_end]
+            for i, c0 in enumerate(cues):
+                for c1 in cues[i:]:
+                    dur = c1.end_ms - c0.start_ms
+                    if dur < 1700:
+                        continue
+                    if dur > 2800:
+                        break
+                    start, stop = c0.start_ms, c1.end_ms
+                    if start - v.at_ms < 400:
+                        start = v.at_ms
+                    if v_end - stop < 400:
+                        stop = v_end
+                    if (0 < start - v.at_ms < 900) or (0 < v_end - stop < 900):
+                        continue
+                    text = " ".join(c.text for c in cues if start <= c.start_ms < stop)
+                    if any(w in text for w in ("下摆", "袖口", "防风")):
+                        continue
+                    dist = abs((start + stop) // 2 - mid_target)
+                    candidates.append((dist, idx, start, stop, text))
+        if not candidates:
+            break
+        candidates.sort(key=lambda x: x[0])
+        in_use_assets = {v.asset_id for v in tl.video if not v.live}
+        used_ranges = [(v.asset_id, max(0, v.in_ms - 1000),
+                        v.in_ms + round((v.out_ms - v.in_ms) * v.speed) + 1000)
+                       for v in tl.video if not v.live]
+        placed = False
+        for _, idx, start, stop, text in candidates[:4]:
+            v = tl.video[idx]
+            v_end = v.at_ms + v.out_ms - v.in_ms
+            dur = stop - start
+
+            def piece(a, b, pic=v):
+                begin = pic.in_ms + round((a - pic.at_ms) * pic.speed)
+                return pic.model_copy(update={"at_ms": a, "in_ms": begin, "out_ms": begin + b - a})
+
+            chosen = None
+            parts = wanted_parts(text.replace("羽绒服", "外套"))
+            part = next((p for p in ("毛领", "领口", "口袋", "帽子") if p in parts), None)
+            if part and find:
+                chosen = _verified_cutaway(piece(start, stop),
+                                           [f for f in footage if f[0] not in in_use_assets],
+                                           part, text, find)
+                if chosen:
+                    chosen = chosen.model_copy(update={"live": False, "lift_shadows": True, "punch": False})
+            if not chosen:
+                # Prefer a presenter asset not already used in opening/ending for visual variety.
+                prefer_unused = used_ranges + [(a, 0, 10_000_000) for a in in_use_assets]
+                found = (_presenter_opening(ctx, product, live_audio, dur, 1, prefer_unused)
+                         or _presenter_opening(ctx, product, live_audio, dur, 1, used_ranges))
+                if found:
+                    clip, _ = found[0]
+                    chosen = v.model_copy(update={
+                        "asset_id": clip.asset_id, "in_ms": clip.in_ms, "out_ms": clip.out_ms,
+                        "at_ms": start, "speed": 1.0, "live": False, "lift_shadows": True,
+                        "room_ms": 0, "smooth": "none", "zoom": (1.0, 1.0), "focus": (0.5, 0.53),
+                        "frame": None, "focus_windows": [], "punch": False,
+                    })
+            if not chosen:
+                continue
+            replacement = ([piece(v.at_ms, start)] if start > v.at_ms else []) + [chosen]
+            if stop < v_end:
+                replacement.append(piece(stop, v_end))
+            tl = tl.model_copy(update={"video": [*tl.video[:idx], *replacement, *tl.video[idx + 1:]]})
+            inserted += 1
+            placed = True
+            break
+        if not placed:
+            break
+    return tl
+
+
+def _legible_detail(box) -> bool:
+    if not box:
+        return False
+    left, top, right, bottom = box
+    return 0.12 <= right - left <= 0.83 and 0.055 <= bottom - top <= 0.64
+
+
+def _detail_insert_options(shot: VideoItem, footage, part: str) -> list[VideoItem]:
+    """Probe actual detail shots, even if their catalog part labels were incomplete."""
+    from ..workers.pilot import _same_color
+
+    length = shot.out_ms - shot.in_ms
+    color = next((tag.color for asset, tag in footage if asset == shot.asset_id and tag.color), None)
+    nearby = [f for f in footage if f[1].quality != "bad" and f[1].shot_type in
+              ("detail_fit", "detail_fabric", "flat_lay", "hanging")
+              and (not color or (f[1].color and _same_color(color, f[1].color)))]
+    nearby.sort(key=lambda f: (f[1].shot_type == "hanging", part not in f[1].parts,
+                               f[0] != shot.asset_id, f[0]))
+    options = []
+    for path, tagged in nearby:
+        # Intake usually probes after the first second. The visual check below verifies frames from the offered range.
+        start = max(0, tagged.start_ms - 1000)
+        rate = min(1.0, (tagged.end_ms - start - 50) / length)
+        if rate < 0.80:
+            continue
+        options.append(shot.model_copy(update={"asset_id": path, "in_ms": start, "out_ms": start + length,
+            "speed": rate, "room_ms": 0, "smooth": "none", "zoom": (1.0, 1.0), "focus": (0.5, 0.5)}))
+        if len(options) == 6:
+            break
+    return options
+
+
+def _verified_swatches(ctx, tl, product, tags, footage, find, *, allow_mid: bool = False) -> list[Overlay]:
+    """Return opening swatch (all modes) or up to 2 color-matched mid-video swatches in material mode."""
+    first = _verified_swatch(ctx, tl, product, tags, footage, find)
+    if first is not None or not allow_mid or not product.colors:
+        return [first] if first is not None else []
+    from ..workers.pilot import _same_color
+
+    swatches: list[Overlay] = []
+    seen_colors: list[str] = []
+    last_at = -4000
+    for shot in tl.video:
+        shot_end = shot.at_ms + shot.out_ms - shot.in_ms
+        if shot_end - shot.at_ms < 1400 or shot.frame or shot.focus_windows:
+            continue
+        for cue in tl.captions:
+            if not (shot.at_ms <= cue.start_ms < shot_end - 700):
+                continue
+            spoken = named_color(cue.text, product.colors)
+            if not spoken or any(_same_color(spoken, prev) for prev in seen_colors):
+                continue
+            if cue.start_ms - last_at < 3500:
+                continue
+            at = shot.in_ms + round((cue.start_ms - shot.at_ms + 450) * shot.speed)
+            filed = any(asset == shot.asset_id and segment.start_ms - 1000 <= at <= segment.end_ms
+                        and segment.quality != "bad" and segment.color and _same_color(spoken, segment.color)
+                        for asset, segment in footage)
+            if not filed:
+                continue
+            target = "外层衣身面料的纯色区域（用于取色，排除毛领、皮肤、内搭、高光和背景）"
+            box, = find([(shot.asset_id, at, target, cue.text)])
+            rgb = _sample_swatch(ctx.frames.still, shot.asset_id, at, box)
+            if rgb:
+                start_ms = max(cue.start_ms, shot.at_ms + 150)
+                end_ms = min(shot_end - 120, max(cue.end_ms, start_ms + 1600))
+                if end_ms - start_ms >= 900:
+                    swatches.append(Overlay(kind="swatch", text=spoken, accent=rgb, x=852, y=955, size=53,
+                                            start_ms=start_ms, end_ms=end_ms))
+                    seen_colors.append(spoken)
+                    last_at = start_ms
+                    break
+        if len(swatches) >= 2:
+            break
+    return swatches
+
+
+def _verified_swatch(ctx, tl, product, tags, footage, find):
+    """An early color cue only gets a swatch when the selected opening confirms the variant."""
+    from ..workers.pilot import _same_color
+
+    shot = tl.video[0]
+    end = min(shot.at_ms + shot.out_ms - shot.in_ms, 4500)
+    for cue in tl.captions:
+        spoken = named_color(cue.text, product.colors)
+        if not spoken and any(k in cue.text for k in ("颜色", "调色", "显白")) and product.colors:
+            only = product.colors[0]
+            if all(_same_color(only, alias) for alias in product.colors):
+                spoken = only
+        if not spoken or cue.start_ms >= end - 700:
+            continue
+        at = shot.in_ms + round((cue.start_ms - shot.at_ms + 450) * shot.speed)
+        tagged = any(t.asset_id == shot.asset_id and t.same_item == "yes" and t.product_visible == "clear"
+                     and t.color and _same_color(spoken, t.color) and abs(t.at_ms - at) <= 1200 for t in tags)
+        filed = any(asset == shot.asset_id and segment.start_ms - 1000 <= at <= segment.end_ms
+                    and segment.quality != "bad" and segment.color and _same_color(spoken, segment.color)
+                    for asset, segment in footage)
+        presenter_footage = getattr(ctx.catalog, "presenter_footage", lambda _: [])
+        presenter = (shot.asset_id in presenter_footage(product.name) and bool(product.colors)
+                     and all(_same_color(spoken, color) for color in product.colors))
+        if not (tagged or filed or presenter):
+            continue
+        target = "外层衣身面料的纯色区域（用于取色，排除毛领、皮肤、内搭、高光和背景）"
+        box, = find([(shot.asset_id, at, target, cue.text)])
+        rgb = _sample_swatch(ctx.frames.still, shot.asset_id, at, box)
+        if rgb:
+            start_ms = max(cue.start_ms, 450) if end >= 2200 else cue.start_ms
+            end_ms = min(end - 200 if end >= 2200 else end, max(cue.end_ms, start_ms + 1700))
+            return Overlay(kind="swatch", text=spoken, accent=rgb, x=852, y=955, size=53,
+                           start_ms=start_ms, end_ms=end_ms)
+        return None
+    return None
+
+
+def _sample_swatch(still, asset, at, box):
+    if not box or len(box) != 4:
+        return None
+    from subprocess import SubprocessError
+
+    import numpy as np
+    from PIL import Image
+
+    try:
+        with Image.open(still(asset, at)) as image:
+            pixels = np.asarray(image.convert("RGB"))
+    except (OSError, ValueError, SubprocessError):
+        return None
+    left, top, right, bottom = box
+    if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+        return None
+    h, w = pixels.shape[:2]
+    margin_x, margin_y = (right - left) * 0.24, (bottom - top) * 0.24
+    patch = pixels[round((top + margin_y) * h):round((bottom - margin_y) * h),
+                   round((left + margin_x) * w):round((right - margin_x) * w)].reshape(-1, 3)
+    if len(patch) < 24 or np.max(np.percentile(patch, 85, axis=0) - np.percentile(patch, 15, axis=0)) > 42:
+        return None
+    return "#%02X%02X%02X" % tuple(np.median(patch, axis=0).astype(int))
 
 
 OPENING_LOOKS = ("look_half", "look_full", "detail_match", "detail_fit")  # the piece on her, not a fabric close-up
@@ -179,6 +613,7 @@ OPENING_TRIES = 12  # start points tried for a sharp first frame
 OPENING_PICTURE_MS = 3000
 OPENING_LEAST_MS = 1000  # of the opening picture, at most, taken from where the piece shows
 TAG_GAP_MS = 3000  # frames tagged this close together are one run (look: one every 2 s)
+OPENING_REST_MS = 1200  # what is left of the old opening picture after the new one: shorter is a flash, so none
 
 
 def opening_shows_it(tl: Timeline, tags: list, sharp=None) -> Timeline:
@@ -191,14 +626,20 @@ def opening_shows_it(tl: Timeline, tags: list, sharp=None) -> Timeline:
     first = tl.video[0]
     mine = sorted((t for t in tags if t.asset_id == first.asset_id), key=lambda t: t.at_ms)
 
-    def shows(t) -> bool:
-        return t.product_visible == "clear" and t.same_item == "yes" and t.shot_type in OPENING_LOOKS
+    def shows(t) -> bool:  # not sitting: a coat bunched up on a chair isn't how it looks (人间晚秋, 2026-12-08)
+        return (t.product_visible == "clear" and t.same_item == "yes" and t.shot_type in OPENING_LOOKS
+                and not (t.action and "坐" in t.action))
+
+    def full(t) -> bool:  # her standing in it head to foot: the editors' opening
+        return shows(t) and t.shot_type == "look_full"
 
     s = first.speed or 1.0
     span = round((first.out_ms - first.in_ms) * s)  # of the replay
     seen = [t for t in mine if first.in_ms - TAG_GAP_MS // 2 <= t.at_ms <= first.in_ms + span]
-    if seen and sum(map(shows, seen)) * 2 >= len(seen):  # shown clearly: as it is; not looked at is no proof (一帘竹吟, 2026-12-07)
-        return tl
+    # the plan's own head-to-foot opening stays (亦安时予, 2026-12-09: her 「正面站立」 was swapped for a half-length
+    # moment of her fiddling with the price tag, as only one tag of three there said full length)
+    if any(map(full, seen)) or (seen and sum(map(shows, seen)) * 2 >= len(seen)):  # not looked at is no proof
+        return tl  # (一帘竹吟, 2026-12-07)
     runs: list[list] = []
     for t in mine:
         if not shows(t):
@@ -214,17 +655,23 @@ def opening_shows_it(tl: Timeline, tags: list, sharp=None) -> Timeline:
         inside = [e for e in ends if OPENING_LEAST_MS <= e < first.out_ms - first.in_ms]
         if inside:
             k = max([e for e in inside if e <= k], default=min(inside))
+    whole = first.out_ms - first.in_ms
+    if 0 < whole - k < OPENING_REST_MS:  # no flash of the old picture after it (亦安时予, 2026-12-09: 0.4 s)
+        k = whole
     need = round(k * s)
-    starts = sorted((t.at_ms for r in runs for t in r if r[-1].at_ms + TAG_GAP_MS // 2 - t.at_ms >= need),
-                    key=lambda ms: abs(ms - first.in_ms))
-    a = next((ms for ms in starts[:OPENING_TRIES] if sharp is None or sharp(first.asset_id, ms)), None)
+    # head to foot first, then the nearest
+    starts = sorted(((t.at_ms, any(map(full, r))) for r in runs for t in r
+                     if r[-1].at_ms + TAG_GAP_MS // 2 - t.at_ms >= need),
+                    key=lambda x: (not x[1], abs(x[0] - first.in_ms)))
+    a = next((ms for ms, _ in starts[:OPENING_TRIES] if sharp is None or sharp(first.asset_id, ms)), None)
     if a is None:
         return tl
+    z0, z1 = first.zoom  # the opening's move stays with the opening picture; the picture after it holds
     shown = first.model_copy(update={"in_ms": a, "out_ms": a + k, "room_ms": 0, "focus": (0.5, 0.5), "frame": None,
-                                     "zoom": (1.0, 1.0)})
-    rest = [] if k >= first.out_ms - first.in_ms else [first.model_copy(update={
-        "in_ms": first.in_ms + need, "out_ms": first.in_ms + need + first.out_ms - first.in_ms - k,
-        "at_ms": first.at_ms + k, "punch": False})]
+                                     "zoom": (z0, z1)})
+    rest = [] if k >= whole else [first.model_copy(update={
+        "in_ms": first.in_ms + need, "out_ms": first.in_ms + need + whole - k,
+        "at_ms": first.at_ms + k, "punch": False, "zoom": (z1, z1)})]
     return tl.model_copy(update={"video": [shown, *rest, *tl.video[1:]]})
 
 
@@ -249,6 +696,8 @@ def fitted_tempo(ctx: RunContext, req, tl: Timeline) -> float:
     """Her pace for this video: limits.tempo, or slower (down to limits.min_tempo) when the narration would come out
     under the shortest allowed length at that pace."""
     shortest = req.options.target_ms[0] * ctx.rules.bar.min_length_share + TEMPO_MARGIN_MS
+    if ctx.rules.showcase_packaging:
+        shortest = max(shortest, min(req.options.target_ms[1], req.options.target_ms[0] + 1000))
     natural = tl.duration_ms / shortest  # the pace that lands exactly on the shortest length
     return round(max(min(ctx.limits.tempo, natural), min(ctx.limits.min_tempo, ctx.limits.tempo)), 3)
 

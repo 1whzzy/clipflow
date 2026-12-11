@@ -85,6 +85,10 @@ class Rules:
     end_card: bool = False  # the product name / colours / price card over the last shot
     fade_out_ms: int = 500  # the video and its sound fade out over the last shot's final moment  # complaints that undercut the product, anywhere in a video
     finish: bool = True  # the house editing style (clipflow/finish.py) and its quality bar
+    showcase_packaging: bool = False  # optional title, callouts and movement on product cutaways
+    lift_product_footage: bool = False  # mildly lift shadows in product cutaways and try-on footage
+    hide_product_specs: bool = False  # leave spoken specs in audio, omit their on-screen text
+    retail_graphics: bool = False  # add a product watermark and style feature labels as stickers
     # who the anchor is, for the tag the shop's editors put in the top corner: {name: {height, weight, top, bottom}}
     # (cm, 斤, and how she calls her figure when showing a top / trousers or a skirt). No entry: no tag.
     hosts: dict[str, dict] = field(default_factory=dict)

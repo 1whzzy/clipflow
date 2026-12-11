@@ -369,6 +369,12 @@ def _norm(text: str) -> str:
     return re.sub(r"[\s，。！？、,.!?；;：:“”\"'…]", "", text)
 
 
+_AI_OPENING_CLICHES = (
+    "试试这件", "试试这款", "今天给大家", "给大家推荐", "推荐这", "推荐一款",
+    "来分享", "今天分享", "强烈推荐", "闭眼入",
+)
+
+
 class PrepareScriptAgent(Agent[ScriptTaskInput, ScriptAnswer]):
     name = "prepare_script"
     title = "脚本生成（素材带货：整理口播脚本）"
@@ -394,6 +400,14 @@ class PrepareScriptAgent(Agent[ScriptTaskInput, ScriptAnswer]):
         if inp.script.status == "final" and (half := mid_phrase_breaks(inp.script.text, [ln.text for ln in out.lines])):
             problems.append(f"这些句子在半句中间断开了，请改在标点处断：{half}")
         if inp.script.status != "final":
+            first = out.lines[0].text.strip()
+            first_len = len(_norm(first))
+            if first_len < 8 or first_len > 24:
+                problems.append(f"开头第 1 句（{first_len} 字）长度不合适，请控制在 10–22 字，短而有力一口气说完")
+            if cliche := next((c for c in _AI_OPENING_CLICHES if c in first), None):
+                problems.append(f"开头第 1 句包含生硬广告套话「{cliche}」，请改成真人主播口语钩子，直接抛显白/显瘦/颜色高级等具体好处")
+            if inp.product.name and inp.product.name != inp.product.category and inp.product.name in first:
+                problems.append(f"开头第 1 句不要生硬念款名「{inp.product.name}」，请改成自然口语（如「这件{inp.product.category}」）并直接给抓人亮点")
             ms = len(_norm("".join(ln.text for ln in out.lines))) * 60_000 // inp.chars_per_minute
             lo, hi = inp.target_ms
             if not lo <= ms <= hi * 1.05:  # 0.9 x lo let a 31 s draft through for 34-40 s

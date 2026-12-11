@@ -113,6 +113,8 @@ class CutAgent(Agent[CutInput, CutAnswer]):
 
 ANSWERS = ("对呀", "对吧", "对不对", "是吧", "是不是", "好不好", "是的", "对", "好吧", "对的", "对啊", "是啊", "可以的", "嗯")
 # 对的: 「…是不是也很好看的，对的」 left half a 对的 at a cut and a stray 对 on the next line (人间晚秋, 2026-12-07)
+LINKERS = ("而且", "然后", "但是", "所以", "因为", "还有")  # a line stopping on one stops mid-thought: 「…很好看哦，对，
+# 而且」 closed a line of 人间晚秋 (2026-12-08, the final listening check refused it)
 
 
 def _bare(text: str) -> str:
@@ -126,6 +128,8 @@ def dangling_end(text: str, calls: list[str]) -> str:
     bare = _bare(text)
     if bare.endswith(ANSWERS):
         return "结尾是应声词"
+    if bare.endswith(LINKERS):
+        return "结尾是没说完的连接词"
     if word := next((w for w in calls if w and w in bare), None):
         return f"是对直播间说的话（{word}）"
     return ""

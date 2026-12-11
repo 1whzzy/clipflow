@@ -19,10 +19,19 @@ class HeadLine(BaseModel):
     text: str
 
 
+class TimedLine(HeadLine):
+    secs: float  # how long she takes to say it
+
+
+class TimedCandidate(HookCandidate):
+    secs: float
+    in_head: int = -1  # its seq in head when it is already in the narration (chosen, it moves to the front), else -1
+
+
 class HookInput(BaseModel):
     product: Product
-    head: list[HeadLine]  # the narration's first sentences, as it stands
-    candidates: list[HookCandidate]  # her sentences from elsewhere in the replay that could open it
+    head: list[TimedLine]  # the narration's first sentences, as it stands
+    candidates: list[TimedCandidate]  # her sentences from elsewhere in the replay that could open it
 
 
 class HookAnswer(BaseModel):
@@ -34,6 +43,7 @@ class HookAnswer(BaseModel):
 
 
 MAX_DROP = 3
+LONGEST_HOOK_S = 7.0  # a first line longer than this is never kept as the opening (the editors' run 2-5 s)
 
 
 class HookAgent(Agent[HookInput, HookAnswer]):
@@ -51,4 +61,8 @@ class HookAgent(Agent[HookInput, HookAnswer]):
             problems.append(f"hook 只能是候选的 n 或 -1，不能是 {out.hook}")
         if not 0 <= out.drop_head <= min(MAX_DROP, max(0, len(inp.head) - 1)):
             problems.append(f"drop_head 只能是 0–{min(MAX_DROP, max(0, len(inp.head) - 1))}")
+        # a long first line kept as the opening breaks rule 2 (一帘竹吟, 2026-12-09: an 11.8 s line kept)
+        if out.hook == -1 and not out.drop_head and inp.head and inp.head[0].secs > LONGEST_HOOK_S and inp.candidates:
+            problems.append(f"现在的第一句有 {inp.head[0].secs} 秒，太长，是中段内容，不能当开头：从候选里换一句短而有力的"
+                            f"（drop_head 填 0，它留在后面）")
         return problems

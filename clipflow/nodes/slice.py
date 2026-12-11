@@ -220,7 +220,8 @@ TOPUP_EXTRA_MS = 8000  # the added stretch: what is missing, up to this much mor
 TOPUP_TRIES = 2  # added stretches tried (one review call each)
 
 
-HOOK_MS = (1500, 9000)  # an opening sentence: this long at her own pace
+HOOK_MS = (1500, 7000)  # an opening sentence: this long at her own pace (the editors' hooks run 2-5 s)
+HOOK_KEEP_MS = 5000  # an opening that names the piece is kept without asking only when it is a hook this short
 HOOK_CANDIDATES = 12
 MAX_HOOK_DROP = 3  # of the narration's first sentences, left out at most
 # the editors' first lines start on the piece, never on a filler or a link to what came before (一帘竹吟, 2026-12-08:
@@ -236,7 +237,7 @@ def hook_front(ctx: RunContext, req, clauses: Transcript, inp: SelectInput, rows
     sentence is her own, from elsewhere in the replay, set apart by pauses; heard and reviewed as joined. One hook call
     and one review call a video; anything that doesn't check out leaves the narration as it was (2026-12-08: openings
     like 「你穿个打底裤，它是不是盖住屁股了，对呀」 and 「看腰身感」 were what most set ours apart from the editors')."""
-    from ..agents.hook import HeadLine, HookAgent, HookCandidate, HookInput
+    from ..agents.hook import HookAgent, HookInput, TimedCandidate, TimedLine
 
     if not (ctx.limits.hook_front and rows and clean and quotes.quotes):
         return quotes, [], []
@@ -256,21 +257,37 @@ def hook_front(ctx: RunContext, req, clauses: Transcript, inp: SelectInput, rows
         else:
             head.append((k, [i]))
     head = head[:HEAD_SENTENCES]
+    def secs(ids) -> float:
+        return round((by_i[ids[-1]].end_ms - by_i[ids[0]].start_ms) / 1000, 1)
+
     opening = "".join(by_i[i].text for i in head[0][1]) if head else ""
-    if opening and names_it(opening, req.product) and not HOOK_FILLER.match(opening) and not CHATTY.search(opening):
-        return quotes, [], ["hook_front:opens_on_the_piece"]  # 「这个大衣有两个非常两百分的穿法」: kept, not asked
-        # (人间晚秋, 2026-12-08: asked again, the agent swapped it for 「版型比较韩版，所以…」)
+    if (opening and names_it(opening, req.product) and not HOOK_FILLER.match(opening) and not CHATTY.search(opening)
+            and secs(quotes.quotes[0].line_ids) * 1000 <= HOOK_KEEP_MS):
+        return quotes, [], ["hook_front:opens_on_the_piece"]  # a short line on the piece: kept, not asked
+    # a long first line is an explanation, not a hook, however it starts: 「这个大衣有两个非常两百分的穿法，一种是…
+    # 还有一种是…」 (13.6 s) opened 人间晚秋; the user (2026-12-08): "not engaging enough for the opening, it would fit
+    # better in the middle"
     cands = [s for s in sents if s["usable"] and HOOK_MS[0] <= s["end"] - s["start"] <= HOOK_MS[1]
              and not set(s["ids"]) & used and opens(s, inp, calls, before)  # names it or its look (take.opens)
              and not HOOK_FILLER.match(s["text"])
              and s["ids"][-1] in after and not bad_ending(s["text"], calls)]
+    # her own later sentences in the narration may open it too, moved to the front, the rest as it was (人间晚秋,
+    # 2026-12-09: its 4th sentence 「黄黑皮穿这个颜色是很显白的」 is an editor's opening, while the hook could only come
+    # from five weak lines elsewhere)
+    moved = [dict(sents[k], head=n) for n, (k, ids) in enumerate(head)
+             if n and k is not None and set(sents[k]["ids"]) == set(ids) and sents[k]["usable"]
+             and HOOK_MS[0] <= sents[k]["end"] - sents[k]["start"] <= HOOK_MS[1]
+             and opens(sents[k], inp, calls, before) and not HOOK_FILLER.match(sents[k]["text"])
+             and ids[-1] in after and not bad_ending(sents[k]["text"], calls)]
     cands.sort(key=lambda s: (s["topic"] not in ("上身效果", "版型", "颜色", "面料"), -s["w"], s["end"] - s["start"]))
-    cands = cands[:HOOK_CANDIDATES]
+    cands = moved + cands[:HOOK_CANDIDATES - len(moved)]
     if not cands:
         return quotes, [], ["hook_front:no_candidates"]
     ask = HookInput(product=req.product,
-                    head=[HeadLine(seq=n, text="".join(by_i[i].text for i in ids)) for n, (_, ids) in enumerate(head)],
-                    candidates=[HookCandidate(n=n, text=s["text"], topic=s["topic"]) for n, s in enumerate(cands)])
+                    head=[TimedLine(seq=n, text="".join(by_i[i].text for i in ids), secs=secs(ids))
+                          for n, (_, ids) in enumerate(head)],
+                    candidates=[TimedCandidate(n=n, text=s["text"], topic=s["topic"], in_head=s.get("head", -1),
+                                               secs=round((s["end"] - s["start"]) / 1000, 1)) for n, s in enumerate(cands)])
     try:
         got = _again(lambda: HookAgent().run_cached(ask, ctx.models, ctx.store))
     except Exception as e:  # noqa: BLE001  the narration as it was
@@ -294,13 +311,19 @@ def hook_front(ctx: RunContext, req, clauses: Transcript, inp: SelectInput, rows
              and not HOOK_FILLER.match(by_i[ids[0]].text)]
     def attempt(first, h, drops) -> tuple:  # (narration or None, flags)
         why, new, drop = "", None, set()
+        gone = set(h["ids"]) if h and "head" in h else set()  # moved to the front: not said twice
         for d in drops:
             drop = {i for _, ids in head[:d] for i in ids}
             rest = []
             for q in quotes.quotes:
-                ids = [i for i in q.line_ids if i not in drop]
-                if ids:
-                    rest.append(q.model_copy(update={"line_ids": ids, "text": "".join(by_i[i].text for i in ids)}))
+                runs: list[list[int]] = [[]]
+                for i in q.line_ids:  # a quote the moved sentence sat inside is two quotes now, either side of it
+                    if i in gone:
+                        runs.append([])
+                    elif i not in drop:
+                        runs[-1].append(i)
+                rest += [q.model_copy(update={"line_ids": ids, "text": "".join(by_i[i].text for i in ids)})
+                         for ids in runs if ids]
             if not rest or (drop and (rest[0].line_ids[0] not in before or HOOK_FILLER.match(rest[0].text))):
                 why = why or "no_pause_after_the_left_out_head"
                 continue
@@ -883,14 +906,40 @@ def trim_room_tails(quotes, by_i: dict, calls: list[str], clean) -> tuple:
     for n, q in enumerate(quotes.quotes):
         ids = list(q.line_ids)
         nxt = quotes.quotes[n + 1].line_ids[0] if n + 1 < len(quotes.quotes) else None
-        while len(ids) > 1 and dangling_end(by_i[ids[-1]].text, calls) and (
-                after is None or ids[-2] in after or (bare_answer(by_i[ids[-1]].text) and nxt != ids[-1] + 1)):
-            # a bare answer the next line runs straight on from stays: cut out, half of it was left between the two
-            # (人间晚秋, 2026-12-08: 「…也很好看的，对的，就这个颜色…」 came out 「…很好看呢，对，就这个颜色」)
-            taken.append(by_i[ids.pop()].text[:12])
+        while len(ids) > 1 and dangling_end(by_i[ids[-1]].text, calls):
+            if after is None or ids[-2] in after or (bare_answer(by_i[ids[-1]].text) and nxt != ids[-1] + 1):
+                # a bare answer the next line runs straight on from stays: cut out, half of it was left between the
+                # two (人间晚秋, 2026-12-08: 「…也很好看的，对的，就这个颜色…」 came out 「…很好看呢，对，就这个颜色」)
+                taken.append(by_i[ids.pop()].text[:12])
+            elif len(ids) > 2 and dangling_end(by_i[ids[-2]].text, calls) and ids[-3] in after:
+                # two of them run together, 「…很好看哦，对，而且」 (人间晚秋, 2026-12-08): both go, back to her pause
+                taken += [by_i[ids.pop()].text[:12], by_i[ids.pop()].text[:12]]
+            elif (k := _pause_back(ids, by_i, after)) is not None:
+                # said in one breath, no pause before the dangling word: back to her last pause, when what goes is
+                # short (人间晚秋, 2026-12-09: 「很好看了呀，很好看哦，对，而且」 at 40-120 ms gaps; 「而且」 was left)
+                while len(ids) > k + 1:
+                    taken.append(by_i[ids.pop()].text[:12])
+            else:
+                break
         out.append(q if len(ids) == len(q.line_ids) else
                    q.model_copy(update={"line_ids": ids, "text": "".join(by_i[i].text for i in ids)}))
     return quotes.model_copy(update={"quotes": out}), taken
+
+
+TAIL_BACK_MS = 2000  # a dangling end is trimmed back to her last pause when no more than this goes (人间晚秋: 1.56 s)
+
+
+def _pause_back(ids: list[int], by_i: dict, after: set | None) -> int | None:
+    """The index in `ids` of the last clause she pauses after, when the clauses after it are short together
+    (TAIL_BACK_MS) and one is left before it; else None."""
+    if not after:
+        return None
+    for k in range(len(ids) - 2, 0, -1):
+        if by_i[ids[-1]].end_ms - by_i[ids[k + 1]].start_ms > TAIL_BACK_MS:
+            return None
+        if ids[k] in after:
+            return k
+    return None
 
 
 class NoProductFootage(ValueError):
@@ -1060,10 +1109,12 @@ def select_quotes(state: RunState, runtime: Runtime[RunContext]) -> dict:
             quotes, entry, more = _final_review(ctx, req, clauses, quotes)
             entries += [entry] if entry else []
             flags += more
-    if ctx.rules.finish and not inp.rework_notes:  # the editors' opening: before the checks, which then see it
+    if ctx.rules.finish:  # the editors' opening: before the checks, which then see it. On a rework too: a narration
+        # re-picked after the review opened on the long 「两种穿法」 line again (人间晚秋, 2026-12-09)
         quotes, more_entries, more_flags = hook_front(ctx, req, clauses, inp, rows, clean, quotes)
         entries += more_entries
         flags += more_flags
+    if ctx.rules.finish and not inp.rework_notes:
         quotes, more_entries, more_flags = tighten_middle(ctx, req, clauses, inp, rows, clean, quotes)
         entries += more_entries
         flags += more_flags

@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 AUDIO = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg"}
-MUSIC_UNDER_DB = 11.0  # the bed under the voice (the references: their pauses ~11-12 dB under her words)
+MUSIC_UNDER_DB = 7.0  # clearly audible music bed under the voice without clipping peaks
 FADE_IN_S, FADE_OUT_S = 0.8, 1.5
 
 
@@ -60,7 +60,7 @@ def with_bed(ffmpeg: str, voice: Path, track: Path, total_s: float, voice_lufs: 
            f"volume={gain:.2f}dB,afade=t=in:st=0:d={FADE_IN_S},afade=t=out:st={max(0.0, total_s - FADE_OUT_S):.3f}:"
            f"d={FADE_OUT_S}[bed]")
     graph = (f"[0:a]aformat=channel_layouts=stereo,asplit=2[v][key];{bed};"
-             "[bed][key]sidechaincompress=threshold=0.1:ratio=3:attack=20:release=400[ducked];"
+             "[bed][key]sidechaincompress=threshold=0.12:ratio=2.2:attack=20:release=350[ducked];"
              "[v][ducked]amix=inputs=2:normalize=0:duration=first[out]")
     subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(voice), "-stream_loop", "-1",
                     "-i", str(track), "-filter_complex", graph, "-map", "[out]", "-ar", "48000", "-c:a", "pcm_s16le",
